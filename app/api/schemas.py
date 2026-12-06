@@ -1,0 +1,121 @@
+"""Request and response models for the HTTP API."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.registry.definitions import WorkflowDefinition
+
+WORKFLOW_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$"
+
+
+class WorkflowCreate(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "name": "company-research",
+                "definition": {
+                    "steps": [
+                        {"id": "research", "activity": "research_company"},
+                        {"id": "analyze", "activity": "analyze_research"},
+                        {"id": "report", "activity": "generate_report"},
+                    ]
+                },
+            }
+        },
+    )
+
+    name: str = Field(pattern=WORKFLOW_NAME_PATTERN)
+    definition: WorkflowDefinition
+
+
+class WorkflowOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    version: int
+    definition: WorkflowDefinition
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkflowList(BaseModel):
+    items: list[WorkflowOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class ExecuteRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"input": {"company_name": "Acme Corp"}}},
+    )
+
+    input: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Initial input; validated against the first step's schema.",
+    )
+
+
+class ExecutionLinks(BaseModel):
+    self: str
+    result: str
+    temporal_ui: str
+
+
+class ExecutionOut(BaseModel):
+    execution_id: uuid.UUID
+    workflow_id: uuid.UUID
+    workflow_name: str
+    workflow_version: int
+    status: str = Field(
+        description="Temporal status (RUNNING, COMPLETED, FAILED, ...) or "
+        "PENDING_START / START_FAILED / NOT_FOUND / UNKNOWN."
+    )
+    temporal_workflow_id: str
+    temporal_run_id: str | None
+    input: dict[str, Any]
+    definition_snapshot: dict[str, Any]
+    start_error: str | None
+    created_at: datetime
+    updated_at: datetime
+    temporal_started_at: datetime | None
+    temporal_closed_at: datetime | None
+    links: ExecutionLinks
+
+
+class ExecutionList(BaseModel):
+    items: list[ExecutionOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class StepResultOut(BaseModel):
+    step_id: str
+    activity: str
+    output: dict[str, Any]
+
+
+class ExecutionResultData(BaseModel):
+    steps: list[StepResultOut]
+    output: dict[str, Any]
+
+
+class ExecutionErrorOut(BaseModel):
+    type: str
+    message: str | None
+    details: Any = None
+
+
+class ExecutionResultOut(BaseModel):
+    execution_id: uuid.UUID
+    status: str
+    finished: bool
+    result: ExecutionResultData | None = None
+    error: ExecutionErrorOut | None = None

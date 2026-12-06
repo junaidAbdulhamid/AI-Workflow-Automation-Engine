@@ -1,0 +1,514 @@
+"""Executions: idempotent startup, reconciliation, status and results.
+
+Write order and failure handling
+--------------------------------
+1. The execution row (request, input, definition snapshot) is committed with
+   ``start_state = pending`` *before* Temporal is called, so a Temporal
+   workflow never exists without its row.
+2. Temporal is started with a stable workflow ID derived from the execution
+   ID, ``id_conflict_policy=USE_EXISTING`` and ``id_reuse_policy=
+   REJECT_DUPLICATE``. Repeating the start is therefore always safe: it can
+   only ever attach to the same single workflow.
+3. Outcome of the start call:
+   - success                -> ``started``
+   - definite rejection     -> ``failed`` (Temporal did not start it). The
+     client may retry with the same Idempotency-Key.
+   - ambiguous (timeout, connection lost mid-call) -> stays ``pending``.
+4. Reconciliation (on any read of the execution, on a duplicate request, or
+   via ``scripts/reconcile_executions.py``): a ``pending`` row is resolved by
+   asking Temporal. If the workflow exists the row becomes ``started``;
+   otherwise the start is retried (safe, see 2).
+
+Status is never stored: it always comes from Temporal (``describe``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import uuid
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from temporalio.client import Client, WorkflowFailureError
+from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
+from temporalio.exceptions import (
+    ApplicationError,
+    FailureError,
+    WorkflowAlreadyStartedError,
+)
+from temporalio.service import RPCError, RPCStatusCode
+
+from app.db.models import (
+    START_FAILED,
+    START_PENDING,
+    START_STARTED,
+    ExecutionRecord,
+)
+from app.registry.activities import ACTIVITY_REGISTRY
+from app.registry.definitions import (
+    DefinitionValidationError,
+    InputValidationError,
+    WorkflowDefinition,
+    build_snapshot,
+    validate_initial_input,
+)
+from app.services import workflow_service
+from app.services.errors import (
+    DefinitionInvalidError,
+    IdempotencyConflictError,
+    InputInvalidError,
+    NotFoundError,
+    TemporalStartFailedError,
+    TemporalUnavailableError,
+)
+from app.workflows.dynamic_types import (
+    DefinitionSnapshot,
+    DynamicWorkflowInput,
+    DynamicWorkflowResult,
+)
+from app.workflows.dynamic_workflow import DynamicWorkflow
+
+logger = logging.getLogger(__name__)
+
+# Fixed namespace: execution IDs derived from (workflow ID, Idempotency-Key)
+# must stay stable across processes and deployments.
+EXECUTION_ID_NAMESPACE = uuid.UUID("7d0c1d5e-4f5a-4c7e-9a43-6a1f2b9d8e01")
+
+# Statuses synthesised from start_state when Temporal has no workflow (yet).
+STATUS_PENDING_START = "PENDING_START"
+STATUS_START_FAILED = "START_FAILED"
+STATUS_NOT_FOUND = "NOT_FOUND"  # started, but gone from Temporal (retention)
+STATUS_UNKNOWN = "UNKNOWN"  # Temporal unreachable (list views only)
+
+NON_TERMINAL_STATUSES = frozenset({"RUNNING", STATUS_PENDING_START})
+
+# gRPC codes meaning the server processed and rejected the start request.
+# Anything else (timeouts, UNAVAILABLE, UNKNOWN, ...) may or may not have
+# reached Temporal, so it is treated as ambiguous.
+_DEFINITE_START_FAILURES = frozenset(
+    {
+        RPCStatusCode.INVALID_ARGUMENT,
+        RPCStatusCode.NOT_FOUND,
+        RPCStatusCode.PERMISSION_DENIED,
+        RPCStatusCode.UNAUTHENTICATED,
+        RPCStatusCode.FAILED_PRECONDITION,
+        RPCStatusCode.RESOURCE_EXHAUSTED,
+        RPCStatusCode.OUT_OF_RANGE,
+        RPCStatusCode.UNIMPLEMENTED,
+    }
+)
+
+
+def _is_connect_failure(err: BaseException) -> bool:
+    # A lazy client that cannot connect raises this before sending anything.
+    return isinstance(err, RuntimeError) and "Failed client connect" in str(err)
+
+
+def _is_temporal_connectivity_error(err: BaseException) -> bool:
+    return isinstance(err, (RPCError, TimeoutError)) or _is_connect_failure(err)
+
+
+def temporal_workflow_id(execution_id: uuid.UUID) -> str:
+    return f"dynamic-execution-{execution_id}"
+
+
+def derive_execution_id(workflow_id: uuid.UUID, idempotency_key: str | None) -> uuid.UUID:
+    if idempotency_key is None:
+        return uuid.uuid4()
+    return uuid.uuid5(EXECUTION_ID_NAMESPACE, f"{workflow_id}:{idempotency_key}")
+
+
+def request_fingerprint(workflow_id: uuid.UUID, normalised_input: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {"workflow_id": str(workflow_id), "input": normalised_input},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def describe_failure(cause: BaseException) -> dict[str, Any]:
+    """Turn a workflow failure into a JSON-safe error object."""
+    if isinstance(cause, ApplicationError):
+        details = cause.details[0] if cause.details else None
+        return {
+            "type": cause.type or "ApplicationError",
+            "message": cause.message,
+            "details": details,
+        }
+    message = cause.message if isinstance(cause, FailureError) else str(cause)
+    return {"type": type(cause).__name__, "message": message, "details": None}
+
+
+@dataclass
+class ExecutionView:
+    record: ExecutionRecord
+    status: str
+    temporal_started_at: datetime | None = None
+    temporal_closed_at: datetime | None = None
+
+
+@dataclass
+class ExecutionOutcome:
+    view: ExecutionView
+    result: DynamicWorkflowResult | None = None
+    error: dict[str, Any] | None = None
+
+    @property
+    def finished(self) -> bool:
+        return self.view.status not in NON_TERMINAL_STATUSES
+
+
+class ExecutionService:
+    def __init__(
+        self,
+        session: AsyncSession,
+        client: Client,
+        *,
+        task_queue: str,
+        rpc_timeout_seconds: float,
+    ):
+        self._session = session
+        self._client = client
+        self._task_queue = task_queue
+        self._rpc_timeout_seconds = rpc_timeout_seconds
+        self._rpc_timeout = timedelta(seconds=rpc_timeout_seconds)
+
+    # ------------------------------------------------------------------ start
+
+    async def start_execution(
+        self,
+        workflow_id: uuid.UUID,
+        raw_input: Any,
+        idempotency_key: str | None,
+    ) -> tuple[ExecutionView, bool]:
+        """Record and start an execution. Returns (view, replayed)."""
+        workflow = await workflow_service.get_workflow(self._session, workflow_id)
+        try:
+            snapshot = build_snapshot(
+                workflow_id=str(workflow.id),
+                name=workflow.name,
+                version=workflow.version,
+                definition=WorkflowDefinition.model_validate(workflow.definition),
+            )
+        except DefinitionValidationError as err:
+            # E.g. an activity was removed from the registry after creation.
+            raise DefinitionInvalidError(
+                "Stored workflow definition is no longer valid",
+                [{"loc": i.loc, "code": i.code, "message": i.message} for i in err.issues],
+            ) from None
+
+        first = ACTIVITY_REGISTRY[snapshot.steps[0].activity]
+        try:
+            normalised_input = validate_initial_input(first, raw_input)
+        except InputValidationError as err:
+            raise InputInvalidError(
+                f"Input does not match the first step's schema "
+                f"({first.input_model.__name__})",
+                err.errors,
+            ) from None
+
+        fingerprint = request_fingerprint(workflow.id, normalised_input)
+        execution_id = derive_execution_id(workflow.id, idempotency_key)
+
+        record = await self._session.get(ExecutionRecord, execution_id)
+        replayed = record is not None
+        if record is None:
+            record, created = await self._insert(
+                execution_id=execution_id,
+                workflow_id=workflow.id,
+                workflow_version=workflow.version,
+                snapshot=snapshot,
+                normalised_input=normalised_input,
+                idempotency_key=idempotency_key,
+                fingerprint=fingerprint,
+            )
+            replayed = not created
+
+        if record.request_hash != fingerprint:
+            raise IdempotencyConflictError(
+                "Idempotency-Key was already used with a different request",
+                {"execution_id": str(record.id)},
+            )
+
+        if record.start_state == START_FAILED:
+            # Explicit retry of a start that Temporal rejected earlier.
+            record.start_state, record.start_error = START_PENDING, None
+            await self._session.commit()
+
+        if record.start_state == START_PENDING:
+            await self._ensure_started(record)
+
+        if record.start_state == START_FAILED:
+            raise TemporalStartFailedError(
+                "Temporal did not start the execution; retry with the same "
+                "Idempotency-Key",
+                {"execution_id": str(record.id), "reason": record.start_error},
+            )
+        return await self._view(record, may_start=False), replayed
+
+    async def _insert(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        workflow_id: uuid.UUID,
+        workflow_version: int,
+        snapshot: DefinitionSnapshot,
+        normalised_input: dict[str, Any],
+        idempotency_key: str | None,
+        fingerprint: str,
+    ) -> tuple[ExecutionRecord, bool]:
+        """Insert the row; returns (record, created)."""
+        record = ExecutionRecord(
+            id=execution_id,
+            workflow_id=workflow_id,
+            workflow_version=workflow_version,
+            definition_snapshot=asdict(snapshot),
+            temporal_workflow_id=temporal_workflow_id(execution_id),
+            input=normalised_input,
+            idempotency_key=idempotency_key,
+            request_hash=fingerprint,
+            start_state=START_PENDING,
+        )
+        self._session.add(record)
+        try:
+            await self._session.commit()
+            return record, True
+        except IntegrityError:
+            # A concurrent request with the same Idempotency-Key won the race.
+            await self._session.rollback()
+            existing = await self._session.get(ExecutionRecord, execution_id)
+            if existing is None:
+                raise
+            return existing, False
+
+    async def _ensure_started(self, record: ExecutionRecord) -> None:
+        """Start (or attach to) the Temporal workflow; update start_state."""
+        snapshot = DefinitionSnapshot.from_dict(record.definition_snapshot)
+        try:
+            handle = await self._client.start_workflow(
+                DynamicWorkflow.run,
+                DynamicWorkflowInput(
+                    execution_id=str(record.id),
+                    definition=snapshot,
+                    input=record.input,
+                ),
+                id=record.temporal_workflow_id,
+                task_queue=self._task_queue,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+                rpc_timeout=self._rpc_timeout,
+            )
+        except WorkflowAlreadyStartedError:
+            # A closed workflow with this ID exists: an earlier attempt
+            # (whose response was lost) did start it.
+            await self._set_start_state(record, START_STARTED)
+            return
+        except Exception as err:
+            if _is_connect_failure(err) or (
+                isinstance(err, RPCError) and err.status in _DEFINITE_START_FAILURES
+            ):
+                logger.warning("Execution %s: start rejected: %s", record.id, err)
+                await self._set_start_state(record, START_FAILED, error=str(err))
+                return
+            if _is_temporal_connectivity_error(err):
+                logger.warning(
+                    "Execution %s: start outcome unknown, left pending: %s",
+                    record.id,
+                    err,
+                )
+                return
+            raise
+        await self._set_start_state(
+            record, START_STARTED, run_id=handle.first_execution_run_id
+        )
+
+    async def _set_start_state(
+        self,
+        record: ExecutionRecord,
+        state: str,
+        *,
+        run_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        record.start_state = state
+        record.start_error = error
+        if run_id:
+            record.temporal_run_id = run_id
+        await self._session.commit()
+
+    # ----------------------------------------------------------------- status
+
+    async def _describe(self, record: ExecutionRecord):
+        handle = self._client.get_workflow_handle(record.temporal_workflow_id)
+        return await handle.describe(rpc_timeout=self._rpc_timeout)
+
+    async def _view(
+        self,
+        record: ExecutionRecord,
+        *,
+        may_start: bool = True,
+        may_write: bool = True,
+    ) -> ExecutionView:
+        """Current status from Temporal, reconciling a pending start if allowed.
+
+        ``may_write`` lets a pending row be marked started once Temporal shows
+        the workflow; ``may_start`` additionally retries the start when the
+        workflow is absent. Raises TemporalUnavailableError if Temporal cannot
+        be reached (except for pending rows, reported as PENDING_START).
+        """
+        if record.start_state == START_FAILED:
+            return ExecutionView(record, STATUS_START_FAILED)
+        try:
+            try:
+                description = await self._describe(record)
+            except RPCError as err:
+                if err.status != RPCStatusCode.NOT_FOUND:
+                    raise
+                if record.start_state == START_STARTED:
+                    return ExecutionView(record, STATUS_NOT_FOUND)
+                if not may_start:
+                    return ExecutionView(record, STATUS_PENDING_START)
+                # Pending and absent from Temporal: complete the start now.
+                await self._ensure_started(record)
+                if record.start_state == START_FAILED:
+                    return ExecutionView(record, STATUS_START_FAILED)
+                if record.start_state == START_PENDING:
+                    return ExecutionView(record, STATUS_PENDING_START)
+                description = await self._describe(record)
+        except Exception as err:
+            if _is_temporal_connectivity_error(err):
+                if record.start_state == START_PENDING:
+                    return ExecutionView(record, STATUS_PENDING_START)
+                raise TemporalUnavailableError(
+                    "Temporal is unavailable; execution status unknown",
+                    {"execution_id": str(record.id)},
+                ) from err
+            raise
+
+        if record.start_state == START_PENDING and may_write:
+            # The ambiguous start did reach Temporal.
+            await self._set_start_state(
+                record, START_STARTED, run_id=description.run_id
+            )
+        status = description.status.name if description.status else STATUS_UNKNOWN
+        return ExecutionView(
+            record,
+            status,
+            temporal_started_at=description.start_time,
+            temporal_closed_at=description.close_time,
+        )
+
+    async def get_execution(self, execution_id: uuid.UUID) -> ExecutionView:
+        return await self._view(await self._get_record(execution_id))
+
+    async def list_executions(
+        self, *, workflow_id: uuid.UUID | None, limit: int, offset: int
+    ) -> tuple[list[ExecutionView], int]:
+        query = select(ExecutionRecord)
+        count = select(func.count()).select_from(ExecutionRecord)
+        if workflow_id is not None:
+            query = query.where(ExecutionRecord.workflow_id == workflow_id)
+            count = count.where(ExecutionRecord.workflow_id == workflow_id)
+        records: Sequence[ExecutionRecord] = (
+            await self._session.scalars(
+                query.order_by(ExecutionRecord.created_at.desc(), ExecutionRecord.id)
+                .limit(limit)
+                .offset(offset)
+            )
+        ).all()
+        total = (await self._session.scalar(count)) or 0
+
+        # Status lookups run concurrently and share one DB session, so the
+        # list view is read-only: it never reconciles (that writes the row).
+        async def view(record: ExecutionRecord) -> ExecutionView:
+            try:
+                return await self._view(record, may_start=False, may_write=False)
+            except TemporalUnavailableError:
+                return ExecutionView(record, STATUS_UNKNOWN)
+
+        views = await asyncio.gather(*(view(r) for r in records))
+        return list(views), total
+
+    # ----------------------------------------------------------------- result
+
+    async def get_result(self, execution_id: uuid.UUID) -> ExecutionOutcome:
+        """Result of a finished execution; never waits for a running one."""
+        view = await self._view(await self._get_record(execution_id))
+        record = view.record
+        if view.status in NON_TERMINAL_STATUSES:
+            return ExecutionOutcome(view)
+        if view.status == STATUS_START_FAILED:
+            return ExecutionOutcome(
+                view,
+                error={
+                    "type": "StartFailed",
+                    "message": record.start_error,
+                    "details": None,
+                },
+            )
+        if view.status == STATUS_NOT_FOUND:
+            return ExecutionOutcome(
+                view,
+                error={
+                    "type": "NotFound",
+                    "message": "Execution is no longer retained by Temporal",
+                    "details": None,
+                },
+            )
+
+        handle = self._client.get_workflow_handle(
+            record.temporal_workflow_id, result_type=DynamicWorkflowResult
+        )
+        try:
+            # The workflow is closed, so this returns promptly; the timeout
+            # guards against a misbehaving server, not a running workflow.
+            result = await asyncio.wait_for(
+                handle.result(rpc_timeout=self._rpc_timeout),
+                timeout=self._rpc_timeout_seconds,
+            )
+        except WorkflowFailureError as err:
+            return ExecutionOutcome(view, error=describe_failure(err.cause))
+        except Exception as err:
+            if _is_temporal_connectivity_error(err):
+                raise TemporalUnavailableError(
+                    "Temporal is unavailable; result unknown",
+                    {"execution_id": str(record.id)},
+                ) from err
+            raise
+        return ExecutionOutcome(view, result=result)
+
+    # ---------------------------------------------------------- reconciliation
+
+    async def reconcile_pending(self, *, limit: int = 100) -> dict[str, int]:
+        """Resolve executions whose start outcome is still unknown."""
+        records = (
+            await self._session.scalars(
+                select(ExecutionRecord)
+                .where(ExecutionRecord.start_state == START_PENDING)
+                .order_by(ExecutionRecord.created_at)
+                .limit(limit)
+            )
+        ).all()
+        counts = {"checked": len(records), "started": 0, "failed": 0, "pending": 0}
+        for record in records:
+            try:
+                await self._view(record)
+            except TemporalUnavailableError:
+                pass
+            counts[record.start_state] += 1
+        return counts
+
+    async def _get_record(self, execution_id: uuid.UUID) -> ExecutionRecord:
+        record = await self._session.get(ExecutionRecord, execution_id)
+        if record is None:
+            raise NotFoundError(f"Execution {execution_id} not found")
+        return record

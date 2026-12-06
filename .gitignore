@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Temporal local dev server persistence
+temporal-dev.db
+temporal-dev.db-*

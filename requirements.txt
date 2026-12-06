@@ -1,0 +1,6 @@
+# Runtime
+temporalio==1.37.0
+
+# Testing
+pytest==9.2.0
+pytest-asyncio==1.5.0
