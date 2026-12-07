@@ -120,13 +120,17 @@ def temporal_workflow_id(execution_id: uuid.UUID) -> str:
     return f"dynamic-execution-{execution_id}"
 
 
-def derive_execution_id(workflow_id: uuid.UUID, idempotency_key: str | None) -> uuid.UUID:
+def derive_execution_id(
+    workflow_id: uuid.UUID, idempotency_key: str | None
+) -> uuid.UUID:
     if idempotency_key is None:
         return uuid.uuid4()
     return uuid.uuid5(EXECUTION_ID_NAMESPACE, f"{workflow_id}:{idempotency_key}")
 
 
-def request_fingerprint(workflow_id: uuid.UUID, normalised_input: dict[str, Any]) -> str:
+def request_fingerprint(
+    workflow_id: uuid.UUID, normalised_input: dict[str, Any]
+) -> str:
     canonical = json.dumps(
         {"workflow_id": str(workflow_id), "input": normalised_input},
         sort_keys=True,
@@ -203,7 +207,10 @@ class ExecutionService:
             # E.g. an activity was removed from the registry after creation.
             raise DefinitionInvalidError(
                 "Stored workflow definition is no longer valid",
-                [{"loc": i.loc, "code": i.code, "message": i.message} for i in err.issues],
+                [
+                    {"loc": i.loc, "code": i.code, "message": i.message}
+                    for i in err.issues
+                ],
             ) from None
 
         first = ACTIVITY_REGISTRY[snapshot.steps[0].activity]

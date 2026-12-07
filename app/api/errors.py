@@ -87,7 +87,10 @@ async def _http_error(_: Request, err: StarletteHTTPException) -> JSONResponse:
 async def _database_error(_: Request, err: Exception) -> JSONResponse:
     logger.error("Database unavailable: %s", err)
     return error_response(
-        503, "database_unavailable", "Database is unavailable", headers={"Retry-After": "5"}
+        503,
+        "database_unavailable",
+        "Database is unavailable",
+        headers={"Retry-After": "5"},
     )
 
 

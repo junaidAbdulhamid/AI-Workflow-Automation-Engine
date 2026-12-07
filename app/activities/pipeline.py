@@ -78,9 +78,7 @@ async def _simulate_step(label: str) -> None:
 @activity.defn(name="dynamic.research_company")
 async def research_company_step(payload: dict) -> dict:
     data = _parse(ResearchCompanyInput, payload)
-    activity.logger.info(
-        "dynamic.research_company attempt %d", activity.info().attempt
-    )
+    activity.logger.info("dynamic.research_company attempt %d", activity.info().attempt)
     await _simulate_step("researching")
     if data.company_name.lower() == SIMULATE_FAILURE_COMPANY:
         raise ApplicationError(

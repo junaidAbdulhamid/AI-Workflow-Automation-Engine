@@ -171,7 +171,10 @@ RESEARCH_PIPELINE = {
 async def create_pipeline(http: httpx.AsyncClient, name: str | None = None) -> dict:
     response = await http.post(
         "/workflows",
-        json={"name": name or f"pipeline-{uuid.uuid4().hex[:8]}", "definition": RESEARCH_PIPELINE},
+        json={
+            "name": name or f"pipeline-{uuid.uuid4().hex[:8]}",
+            "definition": RESEARCH_PIPELINE,
+        },
     )
     assert response.status_code == 201, response.text
     return response.json()

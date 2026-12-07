@@ -37,9 +37,7 @@ class StepDefinition(BaseModel):
 class WorkflowDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    steps: list[StepDefinition] = Field(
-        min_length=1, max_length=MAX_WORKFLOW_STEPS
-    )
+    steps: list[StepDefinition] = Field(min_length=1, max_length=MAX_WORKFLOW_STEPS)
 
 
 @dataclass(frozen=True)
@@ -142,9 +140,7 @@ def build_snapshot(
     )
 
 
-def validate_initial_input(
-    first: RegisteredActivity, payload: Any
-) -> dict[str, Any]:
+def validate_initial_input(first: RegisteredActivity, payload: Any) -> dict[str, Any]:
     """Validate the execution input against the first step; return it normalised."""
     try:
         model = first.input_model.model_validate(payload)

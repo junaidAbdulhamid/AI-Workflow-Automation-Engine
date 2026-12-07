@@ -36,6 +36,11 @@ class Base(DeclarativeBase):
 
 
 class TimestampMixin:
+    # Fetch server-generated timestamps (now()) via RETURNING on INSERT/UPDATE,
+    # so reading them after a commit never triggers a lazy load, which async
+    # sessions cannot do implicitly.
+    __mapper_args__ = {"eager_defaults": True}
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -82,9 +87,7 @@ class ExecutionRecord(TimestampMixin, Base):
         index=True,
     )
     workflow_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    definition_snapshot: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False
-    )
+    definition_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     temporal_workflow_id: Mapped[str] = mapped_column(
         String(255), nullable=False, unique=True
     )

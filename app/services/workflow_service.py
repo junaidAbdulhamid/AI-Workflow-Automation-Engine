@@ -67,9 +67,9 @@ async def list_workflows(
         query = query.where(WorkflowRecord.name == name)
         count = count.where(WorkflowRecord.name == name)
     rows = await session.scalars(
-        query.order_by(
-            WorkflowRecord.name, WorkflowRecord.version.desc()
-        ).limit(limit).offset(offset)
+        query.order_by(WorkflowRecord.name, WorkflowRecord.version.desc())
+        .limit(limit)
+        .offset(offset)
     )
     return rows.all(), (await session.scalar(count)) or 0
 

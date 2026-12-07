@@ -69,9 +69,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 "is implemented",
             )
         length = request.headers.get("content-length")
-        if length is not None and (not length.isdigit() or int(length) > MAX_REQUEST_BYTES):
+        if length is not None and (
+            not length.isdigit() or int(length) > MAX_REQUEST_BYTES
+        ):
             return error_response(
-                413, "payload_too_large", f"Request body exceeds {MAX_REQUEST_BYTES} bytes"
+                413,
+                "payload_too_large",
+                f"Request body exceeds {MAX_REQUEST_BYTES} bytes",
             )
         return await call_next(request)
 
