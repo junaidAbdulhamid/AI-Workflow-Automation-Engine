@@ -4,8 +4,9 @@ An AI automation engine powered by [Temporal](https://temporal.io). It gives AI 
 
 - **Module 1.1: Temporal Fundamentals.** A small Temporal application that shows durable workflow execution, activities, workers, task queues, persistent event history, and recovery after a worker crash.
 - **Module 1.2: Workflow Execution Engine.** A FastAPI and PostgreSQL service for creating workflow definitions from allowlisted activities. A generic `DynamicWorkflow` runs them asynchronously on Temporal, and the API reports their status and results. [Jump to Module 1.2](#module-12-workflow-execution-engine).
+- **Module 1.3: AI Agent Integration.** LLM activities (OpenAI async SDK), a bounded LangGraph research agent, an HTTP client for the Agentic RAG service, an approved web-search tool, a versioned activity registry, and `$input` / `$steps` input mapping between steps. [Jump to Module 1.3](#module-13-ai-agent-integration).
 
-All activities are simulated with fixture data and sleeps, so there are no external APIs and no cost.
+Modules 1.1 and 1.2 use simulated activities only. Module 1.3's AI activities default to deterministic **mock** providers, so nothing paid or external runs until you switch a provider on in `.env`.
 
 ---
 
@@ -376,7 +377,7 @@ The first run downloads the Temporal time-skipping test-server binary, so it nee
 
 ## Limitations
 
-- Activities are simulated. There are no real research sources or LLM calls.
+- Module 1.2's own activities are simulated. (Module 1.3 adds real LLM, agent, RAG and search activities.)
 - **No authentication or tenant isolation.** The API rejects non-loopback clients (`ALLOW_NON_LOCAL_CLIENTS=false`) and should only be bound to `127.0.0.1`. Don't expose it.
 - Steps run sequentially only. There's no parallelism, branching, human approval or LangGraph yet.
 - Reconciliation happens when an execution is read, plus a manual sweep script. There's no background scheduler.
@@ -385,3 +386,299 @@ The first run downloads the Temporal time-skipping test-server binary, so it nee
 - `/health` is liveness only; it doesn't check PostgreSQL or Temporal.
 - Module 1.1's `generate_report` doesn't heartbeat, so recovering from a crash during it takes up to its 15s timeout.
 - It runs only against a local dev server, with no TLS.
+
+---
+
+# Module 1.3: AI Agent Integration
+
+Module 1.3 turns `DynamicWorkflow` into an AI workflow engine. Steps can now call an LLM, run a bounded LangGraph research agent, query the separate **Agentic RAG** service over HTTP, run an approved web search, and validate a generated report. Every one of these is an ordinary Temporal **activity**, registered in the allowlist under a name and version. Workflow code still does no I/O.
+
+Module 1.2's endpoints, database schema and three-step definitions are unchanged and keep working. In-flight 1.2 executions replay against the new code (this is tested against a recorded 1.2 history).
+
+## Architecture
+
+```
+ POST /workflows  ──►  definitions.py: registry lookup (name, version), side-effect gate,
+ (definition with       mapping check ($input / $steps types), declared inputs
+  inputs + mappings)             │
+                                 ▼
+ POST /workflows/{id}/execute ─► execution input validated ─► immutable snapshot
+                                 (per step: versioned activity type, timeouts, retry policy,
+                                  frozen non-retryable error types, input mapping)
+                                 │ start_workflow(snapshot, input)
+                                 ▼
+ ┌─────────────────────────── Temporal worker ───────────────────────────────┐
+ │ DynamicWorkflow (deterministic: no I/O, clock or registry reads)          │
+ │   for each step: resolve_mapping(input, earlier outputs)  ◄── pure function│
+ │                  execute_activity(step.activity_type, retry=snapshot)     │
+ ├───────────────────────────────────────────────────────────────────────────┤
+ │ Activities (all I/O lives here; credentials read from worker env)         │
+ │  agent.research.v1 ─► LangGraph graph (in memory)                         │
+ │        plan → retrieve → analyze → evaluate ─┬─ sufficient / limit → END  │
+ │                  ▲                           └─ refine ─┐                 │
+ │                  └──────────────────────────────────────┘                 │
+ │        retrieve uses ToolExecutor: company_lookup, web_search, rag_query  │
+ │  llm.summarize.v1 / llm.classify.v1 / llm.generate_report.v1 ─► OpenAI     │
+ │  rag.query.v1 ─► HttpRAGClient ─► POST {RAG_SERVICE_URL}/query             │
+ │  tools.web_search.v1 ─► Tavily (fixed endpoint)                           │
+ │  report.validate.v1 (deterministic, no I/O)                               │
+ └───────────────────────────────────────────────────────────────────────────┘
+          │ (mock providers by default)          │
+          ▼                                      ▼
+   OpenAI API / Tavily                  Agentic RAG service (separate project)
+```
+
+| Layer | Files |
+|---|---|
+| AI activities | [app/activities/llm.py](app/activities/llm.py), [agent.py](app/activities/agent.py), [retrieval.py](app/activities/retrieval.py), [quality.py](app/activities/quality.py), [common.py](app/activities/common.py) (payload limits, error conversion, heartbeats), [ai_schemas.py](app/activities/ai_schemas.py) |
+| LangGraph agent and prompts (no Temporal imports) | [app/agents/research_agent.py](app/agents/research_agent.py), [app/agents/prompts.py](app/agents/prompts.py) |
+| Provider clients and settings | [app/integrations/](app/integrations/): `llm.py` (OpenAI + mock), `rag.py`, `search.py`, `settings.py`, `errors.py`, `factory.py` |
+| Approved tools | [app/tools/registry.py](app/tools/registry.py) |
+| Versioned registry, definition validation, mapping checks | [app/registry/activities.py](app/registry/activities.py), [definitions.py](app/registry/definitions.py), [mapping_check.py](app/registry/mapping_check.py) |
+| Runtime mapping resolver (workflow-safe) | [app/workflows/mapping.py](app/workflows/mapping.py) |
+| Registry endpoint | [app/api/routes/activities.py](app/api/routes/activities.py) (`GET /activities`) |
+| Example workflow | [examples/ai_research_workflow.json](examples/ai_research_workflow.json) |
+
+## Activity registry
+
+Each entry has a name, version, category, input and output schemas, a timeout policy, a retry policy, the error types a retry can't fix, permission metadata and a side-effect class. `GET /activities` lists all of it, including the JSON schemas.
+
+| Activity (v1) | Category | Timeout / heartbeat | Attempts | Permissions | Purpose |
+|---|---|---|---|---|---|
+| `research_company`, `analyze_research`, `generate_report` | simulated | 30s or 15s / 5s | 3 | none | Module 1.2 steps, unchanged |
+| `llm.summarize` | llm | 60s / 10s | 3 | `llm:invoke` | Summary and key points (structured output) |
+| `llm.classify` | llm | 60s / 10s | 3 | `llm:invoke` | Labels from a caller-supplied set only |
+| `llm.generate_report` | llm | 90s / 10s | 3 | `llm:invoke` | Cited report; citations are built from retrieved sources, not invented by the model |
+| `agent.research` | agent | 180s / 15s | 2 | `llm:invoke`, `network:web_search`, `network:rag_service` | Bounded LangGraph research agent |
+| `rag.query` | rag | 45s / 10s | 3 | `network:rag_service` | Agentic RAG answer with citations |
+| `tools.web_search` | tool | 20s / 10s | 3 | `network:web_search` | Approved web search |
+| `report.validate` | quality | 10s / none | 2 | none | Structure and citation checks |
+
+**Versions:** each version's Temporal activity type is frozen as `<name>.v<n>`. A changed implementation ships as a new version, so executions that already froze the old type keep calling it. A step may pin `"version": 1`. An unpinned step resolves to the latest version when the execution's snapshot is built.
+
+**Side effects:** an activity marked `write_external` (sending email, updating a CRM, …) is refused at definition validation, and the tool executor refuses such tools too. None are registered. They stay disabled until idempotency keys and authorization exist for them.
+
+**Permissions** are metadata for now: they're listed per activity, but the API has no users to grant them to (see Limitations).
+
+## Input/output mapping
+
+Each step may declare `input`: a map from fields of its activity's input to either a **reference** or a **JSON literal**.
+
+| Reference | Resolves to |
+|---|---|
+| `$input` / `$input.company` | the execution input, or a field of it |
+| `$steps.research` | an earlier step's whole output |
+| `$steps.research.findings`, `$steps.research.sources.0.url` | a field, or list index, inside an earlier step's output |
+| `"$$5"` | the literal string `"$5"` (escape) |
+
+References are split on `.` and walked one segment at a time. There's no expression language, `eval`, templating or code execution, and strings nested inside literal objects or lists are never interpreted.
+
+**Checked before anything runs (422 `invalid_workflow_definition`):** reference syntax, unknown steps, references to the step itself or a later step (`reference_not_executed`), unknown fields along the path (`invalid_path`), type compatibility (e.g. `list[str]` into `str`, or an optional value into a required field), required input fields left unmapped, unknown input fields, invalid literals, duplicate step IDs, and unknown activity versions.
+
+**Checked at run time:** list indexes and anything else that depends on actual values. A failure ends the workflow with a non-retryable `InputMappingError` that names the step and keeps the completed steps' results. The activity then validates its own input schema as well.
+
+**Declared inputs:** a definition can declare its execution inputs (`string`, `integer`, `number`, `boolean` or `string_list`, with `required` and `max_length`). The execution input is validated against them with unknown fields rejected. When `inputs` are declared, the first step must map them.
+
+**Backward compatibility:** a step without `input` behaves exactly as in Module 1.2: it receives the previous step's output, and its schema must match. A legacy first step's input schema doubles as `$input`, so mapped steps can be appended to an old pipeline. 1.2 definitions are stored and returned byte-for-byte as before.
+
+## Complete example: research → RAG → report → validation
+
+[examples/ai_research_workflow.json](examples/ai_research_workflow.json):
+
+```json
+{
+  "name": "ai-company-research",
+  "definition": {
+    "inputs": {
+      "company":           {"type": "string", "max_length": 200},
+      "questions":         {"type": "string_list", "max_length": 300},
+      "internal_question": {"type": "string", "max_length": 2000}
+    },
+    "steps": [
+      {"id": "research", "activity": "agent.research", "version": 1,
+       "input": {"topic": "$input.company", "questions": "$input.questions",
+                 "use_web": true, "use_rag": false, "min_sources": 3}},
+      {"id": "knowledge", "activity": "rag.query", "version": 1,
+       "input": {"question": "$input.internal_question"}},
+      {"id": "report", "activity": "llm.generate_report", "version": 1,
+       "input": {"topic": "$input.company",
+                 "findings": "$steps.research.findings",
+                 "analysis": "$steps.research.analysis",
+                 "sources": "$steps.research.sources",
+                 "rag_answer": "$steps.knowledge.answer",
+                 "rag_citations": "$steps.knowledge.citations",
+                 "audience": "executive", "max_words": 600}},
+      {"id": "validate", "activity": "report.validate", "version": 1,
+       "input": {"report": "$steps.report", "min_sections": 2,
+                 "require_citations": true}}
+    ]
+  }
+}
+```
+
+The final output is the validation verdict plus the report it checked. Every report citation carries its provenance: `W*` web results keep their URL, `P*` is the curated company profile, and `K*`/`R*` RAG chunks keep `filename`, `page_number`, `source_id` and `chunk_id` exactly as the RAG service returned them.
+
+## The research agent
+
+[app/agents/research_agent.py](app/agents/research_agent.py) is a compiled LangGraph `StateGraph`:
+
+- **plan:** the LLM turns the topic and questions into up to 3 search queries.
+- **retrieve:** runs approved tools only, through `ToolExecutor`: `company_lookup` (local reference data), `web_search`, and `rag_query` when `use_rag` is set.
+- **analyze:** the LLM condenses the evidence into findings tagged with evidence IDs.
+- **evaluate:** the LLM judges whether the context is sufficient, then **code** decides: stop if sufficient, if `AGENT_MAX_REFINEMENTS` is reached, if the tool budget is spent, or if the suggested query was already run.
+- **refine:** queues the refined query for another retrieval round.
+
+Limits enforced in code:
+- `AGENT_MAX_REFINEMENTS` (default 2)
+- `AGENT_MAX_TOOL_CALLS` per run (default 8). Rejected calls don't consume budget.
+- LangGraph `recursion_limit` (default 25) as a backstop against routing bugs. The worker refuses to start if it's below the `5 + 4 × refinements` super-steps a full run needs.
+- `AGENT_TIMEOUT_SECONDS` wall clock per attempt (default 150, which must fit within the activity's 180s timeout)
+- caps on queries, findings (8), sources (15) and text lengths
+
+Exceeding the recursion limit fails with a non-retryable `AgentLimitExceeded`. A timeout fails with a retryable `AgentTimeout`.
+
+### Activity-level recovery vs. node-level checkpointing
+
+The whole graph runs **inside one activity**. Temporal records the activity's *result*, not the agent's intermediate state:
+
+- If the worker crashes, or an attempt fails retryably, the next attempt runs the graph **again from START**: plan, retrieve, and so on. LLM and search calls made by the failed attempt are made again (and billed again). That's why `agent.research` allows only 2 attempts.
+- Temporal does **not** checkpoint individual LangGraph nodes. Heartbeats carry the current node name, which helps diagnosis and detects a dead worker within 15s, but they aren't used to resume.
+- LangGraph's own node-level checkpointing would need a checkpointer (for example a Postgres saver) keyed by a stable thread ID such as the workflow and step ID. The agent would then resume from its last completed super-step on retry. That isn't enabled here: no checkpointer is configured and agent state is in memory only.
+- The alternative is to model each node as its own Temporal activity, so that Temporal records each node's result. That's a workflow-level design change and isn't done in this module.
+
+Once the activity completes, its output is durable in Temporal history like any other step, so later steps never re-run the agent.
+
+## Integrations
+
+**LLM (OpenAI async SDK).**
+- The model names `LLM_MODEL` and `LLM_REPORT_MODEL` come from configuration.
+- The key comes from the worker's environment.
+- Each call has an explicit timeout (`LLM_TIMEOUT_SECONDS`, and 10s to connect) and an output-token cap.
+- Responses use structured output: `response_format` is a strict Pydantic schema.
+- **SDK retries are off (`max_retries=0`).** Temporal's retry policy is the only retry layer. With both enabled, one step could make 3 × 3 = 9 billed calls, and the SDK's backoff would eat into the activity timeout.
+- Errors are mapped to stable types with an explicit retry decision. The upstream message is dropped, because OpenAI's 401 text contains a key fragment and 400 bodies can echo the prompt. The HTTP status and request ID are kept.
+
+**Agentic RAG service.**
+- `POST {RAG_SERVICE_URL}/query` with `{"question": ...}` and `Authorization: Bearer RAG_SERVICE_TOKEN`.
+- The response is validated: unknown extra fields are ignored, and a missing or mistyped field is `RAGResponseInvalid`.
+- The response is capped at 1 MB, and the answer and citations are truncated with `truncated: true`.
+- An answer with no sources is an abstention (`abstained: true`).
+- Redirects aren't followed, so the token never goes to another host.
+- The worker refuses a plain-`http` URL with a token unless the host is loopback, and refuses URLs with embedded credentials.
+- Tests use `httpx.MockTransport` against the service's documented contract, so the previous project doesn't need to be running.
+
+**Web search.** Tavily is called at a fixed endpoint. A workflow supplies only the query text and a result count, which is capped by `SEARCH_MAX_RESULTS`. Result URLs are returned as data and never fetched.
+
+**Approved tools.** Only three tools exist: `web_search`, `rag_query` and `company_lookup`. None accepts a URL. Nothing executes Python or shell commands, and nothing has unrestricted network access.
+
+## Reliability and security
+
+| Concern | How it's handled |
+|---|---|
+| Bounded retries | Attempts (2–3), backoff and timeouts are frozen into each step's snapshot |
+| Non-retryable failures | Invalid input, payload too large, missing configuration, authentication, quota, bad request, refusal, response-schema mismatch, agent limit, tool not allowed. Each activity's list is frozen in the snapshot, so the classification holds even if an error is raised without `non_retryable=True` |
+| Retryable failures | Timeouts, connection errors, 5xx, rate limits (with `Retry-After`, up to 60s, used as Temporal's next retry delay) |
+| Secrets | `SecretStr` in worker settings only, read inside activities, never in payloads, never logged, never in error messages. Tests assert they're absent from history. Blank `KEY=` lines mean unset |
+| Logs | Sizes, counts, model names and node names only; never prompt or response text |
+| Prompt injection | Retrieved content is sent as a JSON document, with an instruction to treat it as untrusted data. Labels and citations are checked against the allowed sets in code |
+| Side effects | `write_external` activities and tools are refused (see above) |
+| Startup checks | The worker exits if credentials are missing for an enabled provider, the RAG URL is unsafe, a provider timeout doesn't fit its activity's timeout, or the recursion limit is too low |
+
+### Payload limits and large artifacts
+
+Every step input and output is a Temporal payload, so it's stored in event history and kept in workflow state until the run ends. Limits:
+- execution input: 64 KB
+- mapped step input: 128 KB
+- AI step output: 32 KB
+- a definition's mapping: 16 KB
+- text fields have their own caps
+
+Going over a limit fails fast with a non-retryable `PayloadTooLargeError`.
+
+Large artifacts (documents, full LLM transcripts, embeddings, files) must not travel through the workflow. Store them in an external store (an object store, or a PostgreSQL table) from inside an activity, keyed by a deterministic ID such as `{execution_id}/{step_id}` so retries overwrite rather than duplicate. Return only that ID plus small metadata, and pass the ID to later steps with a mapping. No such store exists yet; current outputs are small by construction.
+
+## Running Module 1.3
+
+```bash
+pip install -r requirements.txt        # adds openai, langgraph, httpx
+cp .env.example .env                   # every provider defaults to mock
+docker compose up -d --wait
+alembic upgrade head                   # no new migrations in 1.3
+temporal server start-dev --db-filename temporal-dev.db
+python -m app.temporal.worker          # logs "AI providers: llm=mock ..." or exits on bad config
+uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+```
+
+To use real providers, set these in `.env` for the **worker** (the API never calls them):
+
+| Variable | Default | Notes |
+|---|---|---|
+| `LLM_PROVIDER` | `mock` | `openai` requires `OPENAI_API_KEY` |
+| `OPENAI_API_KEY` | (none) | |
+| `LLM_MODEL` / `LLM_REPORT_MODEL` | `gpt-4.1-mini` / same | |
+| `LLM_TIMEOUT_SECONDS` | 45 | at most 55 |
+| `LLM_MAX_OUTPUT_TOKENS` | 1500 | |
+| `RAG_PROVIDER` | `mock` | `http` calls the Agentic RAG service |
+| `RAG_SERVICE_URL` | `http://localhost:8000` | https required off-loopback when a token is set. If the RAG service also uses port 8000, run one of the two on another port |
+| `RAG_SERVICE_TOKEN` | (none) | |
+| `RAG_TIMEOUT_SECONDS` | 30 | at most 40 |
+| `SEARCH_PROVIDER` | `mock` | `tavily` requires `TAVILY_API_KEY` |
+| `TAVILY_API_KEY` | (none) | |
+| `SEARCH_TIMEOUT_SECONDS` | 10 | at most 15 |
+| `SEARCH_MAX_RESULTS` | 5 | |
+| `AGENT_MAX_REFINEMENTS` / `AGENT_MAX_TOOL_CALLS` / `AGENT_RECURSION_LIMIT` / `AGENT_TIMEOUT_SECONDS` | 2 / 8 / 25 / 150 | |
+
+Restart the worker after changing these. Settings are read once per process.
+
+## API walkthrough (AI workflow)
+
+```bash
+# What can a definition use?
+curl -s localhost:8000/activities | jq '.items[] | {name, version, category, permissions}'
+
+# Create the example workflow
+jq '{name, definition}' examples/ai_research_workflow.json \
+  | curl -s -X POST localhost:8000/workflows -H 'content-type: application/json' -d @-
+WID=<id from the response>
+
+# Execute with the example input
+jq '{input: .example_input}' examples/ai_research_workflow.json \
+  | curl -s -X POST localhost:8000/workflows/$WID/execute \
+      -H 'content-type: application/json' -H 'Idempotency-Key: ai-demo-1' -d @-
+EID=<execution_id from the response>
+
+curl -s localhost:8000/executions/$EID/result | jq '.result.output | {valid, issues, citation_count}'
+curl -s localhost:8000/executions/$EID/result | jq '.result.output.report.citations'
+```
+
+Things to try:
+- **Static validation:** change `"$steps.research.findings"` to `"$steps.validate.report"` and re-post. You get `422` with `reference_not_executed`.
+- **Input validation:** execute with `{"input": {"company": "Acme"}}`. You get `422 invalid_execution_input` listing the missing inputs.
+- **Non-retryable auth failure:** set `LLM_PROVIDER=openai` with an invalid `OPENAI_API_KEY`. The worker starts (the key is present), and the `research` step fails after **one** attempt with `LLMAuthError`. The message has no key in it.
+- **Retryable outage:** set `RAG_PROVIDER=http` with nothing listening at `RAG_SERVICE_URL`. The `knowledge` step makes 3 attempts with backoff, then the workflow fails with `RAGUnavailable` and keeps `research` in `completed_steps`.
+- **Crash during the agent:** with real providers, `kill -9` the worker while `research` is running, then restart it. The attempt times out on its heartbeat (15s), and attempt 2 re-runs the graph from the start.
+
+## Tests (Module 1.3)
+
+`pytest` runs everything (286 tests). Paid providers are never called: a fixture in `conftest.py` forces every provider to `mock` regardless of `.env`.
+
+| File | What it covers |
+|---|---|
+| `tests/test_mapping.py` | The resolver (references, list indexes, `$$` escape, determinism, no expression language) and static checks (missing and unknown fields, incompatible and nullable types, unknown steps and steps not yet executed) |
+| `tests/test_registry_ai.py` | Registry completeness and bounds, error classification, version lookup, startup config checks and RAG URL rules, the example definition, snapshot contents and round-trip, 1.2 compatibility, invalid mapped definitions, the side-effect gate, declared-input validation, payload limits |
+| `tests/test_integrations.py` | The real OpenAI SDK on a mock transport: structured output, `max_retries=0` (one request per attempt), each status mapped and sanitised, timeouts, refusals. The RAG client: auth header, citation fields preserved, abstention, every failure class, redirects not followed, truncation. Tavily: fixed endpoint, URL filtering, failure classes. Secrets kept out of reprs |
+| `tests/test_agent.py` | Agent stop reasons (sufficient, max refinements, tool budget, repeated query), the recursion backstop, timeout, RAG provenance, disallowed tools, LLM failure propagation, output bounds, the exact minimum recursion limit, and the tool executor's allowlist, budget and side-effect refusal |
+| `tests/test_ai_activities.py` | Each AI activity in `ActivityEnvironment`: outputs, label allowlist, citation construction, error conversion (including `Retry-After`), missing credentials, invalid input, payload limits, agent heartbeats naming nodes, agent limits, report validation |
+| `tests/test_ai_workflow.py` | Real Temporal dev server: the full example workflow (with no secrets in history, and replaying deterministically), runtime mapping failure, retry policy by error type (auth/quota: 1 attempt; rate limit/unavailable: 3), RAG outage, recovery from a transient failure, mixing 1.2 steps with mapped steps |
+| `tests/test_replay_compat.py` | A recorded **Module 1.2** history replays with the current workflow code |
+| `tests/test_api_ai_workflows.py` | PostgreSQL + Temporal through the API: `GET /activities`, the example end to end, 422 for invalid mappings, declared-input validation, credential-like fields rejected |
+
+## Limitations (Module 1.3)
+
+- **No node-level checkpointing** for the agent. A retry re-runs the whole graph (see above).
+- **Permissions are metadata only.** The API is still unauthenticated and loopback-only, so there's no per-user authorization of activities or tools.
+- No external side effects yet (by design). There's also no artifact store, so large outputs are rejected rather than offloaded.
+- Unpinned steps follow the latest activity version for *new* executions. Pin `version` to fix behaviour.
+- Mock providers are deterministic stand-ins. They exercise the plumbing, not model quality.
+- Steps still run sequentially. There's no parallel execution, branching or human approval yet.
+- Static type checks are coarse (JSON shapes and model identity). Value constraints such as lengths are enforced by each activity at run time.

@@ -1,18 +1,53 @@
 """Workflow definition schema, validation and snapshot resolution.
 
-Everything that can be checked before execution is checked here: shape and
-length (Pydantic), unknown activities, duplicate step IDs, step-to-step schema
-compatibility, and the initial input against the first step's input schema.
+Everything that can be checked before execution is checked here:
+
+- shape and length (Pydantic), step ID syntax and uniqueness
+- unknown activities and unknown activity versions
+- activities whose side effects are disabled (``write_external``)
+- step-to-step schema compatibility for unmapped (Module 1.2 style) steps
+- input mappings (``$input.x`` / ``$steps.<id>.y``): syntax, unknown or
+  not-yet-executed steps, unknown fields, type compatibility, missing
+  required fields (see app/registry/mapping_check.py)
+- the execution input against the declared ``inputs`` (or, for Module 1.2
+  definitions, against the first step's input schema)
+
+Versions: a step may pin ``version``; an unpinned step resolves to the
+latest registered version when the execution snapshot is built. Either way
+the snapshot freezes the versioned Temporal activity type, so an execution
+that has started is never affected by a later registry change.
 """
 
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    create_model,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
-from app.registry.activities import ACTIVITY_REGISTRY, RegisteredActivity
+from app.registry.activities import (
+    ACTIVITY_REGISTRY,
+    ACTIVITY_VERSIONS,
+    DISABLED_SIDE_EFFECTS,
+    RegisteredActivity,
+    get_activity,
+)
+from app.registry.mapping_check import Shape, check_mapping
+from app.tools.registry import no_control_chars
 from app.workflows.dynamic_types import (
     MAX_WORKFLOW_STEPS,
     DefinitionSnapshot,
@@ -20,6 +55,54 @@ from app.workflows.dynamic_types import (
 )
 
 STEP_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,62}$"
+INPUT_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+
+SNAPSHOT_VERSION = 2  # 1 = Module 1.2 (no mapping/versions), 2 = Module 1.3
+
+MAX_DECLARED_INPUTS = 20
+MAX_MAPPING_FIELDS = 30
+# A mapping is configuration (references and small literals), not data.
+MAX_MAPPING_BYTES = 16 * 1024
+# The execution input is stored in PostgreSQL and in Temporal history.
+MAX_EXECUTION_INPUT_BYTES = 64 * 1024
+MAX_INPUT_STRING_CHARS = 20_000
+MAX_INPUT_LIST_ITEMS = 20
+
+InputType = Literal["string", "integer", "number", "boolean", "string_list"]
+
+
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, separators=(",", ":"), default=str).encode())
+
+
+class InputFieldSpec(BaseModel):
+    """One declared execution input (a small, fixed type vocabulary)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: InputType
+    required: bool = True
+    description: str | None = Field(default=None, max_length=300)
+    max_length: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_INPUT_STRING_CHARS,
+        description="Max characters (string) or per item (string_list).",
+    )
+
+    @model_validator(mode="after")
+    def _max_length_only_for_text(self) -> InputFieldSpec:
+        if self.max_length is not None and self.type not in ("string", "string_list"):
+            raise ValueError("max_length applies only to string and string_list")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optionals(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        for key in ("description", "max_length"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class StepDefinition(BaseModel):
@@ -32,12 +115,74 @@ class StepDefinition(BaseModel):
     activity: str = Field(
         min_length=1, max_length=100, description="Allowlisted activity name."
     )
+    version: int | None = Field(
+        default=None,
+        ge=1,
+        le=1000,
+        description="Pin an activity version; omitted = latest registered.",
+    )
+    input: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Input mapping: activity input field -> reference ('$input.x', "
+            "'$steps.<id>.y') or JSON literal ('$$' escapes a leading '$'). "
+            "Omitted = the previous step's output (Module 1.2 chaining)."
+        ),
+    )
+
+    @field_validator("input")
+    @classmethod
+    def _bounded_mapping(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if len(value) > MAX_MAPPING_FIELDS:
+            raise ValueError(f"at most {MAX_MAPPING_FIELDS} mapped fields")
+        if _json_size(value) > MAX_MAPPING_BYTES:
+            raise ValueError(
+                f"mapping is larger than {MAX_MAPPING_BYTES} bytes; pass large "
+                "data as execution input or by reference"
+            )
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optionals(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Module 1.2 definitions serialise exactly as they were posted.
+        data = handler(self)
+        for key in ("version", "input"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class WorkflowDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    inputs: dict[str, InputFieldSpec] | None = Field(
+        default=None,
+        description="Declared execution inputs, referenced as '$input.<name>'.",
+    )
     steps: list[StepDefinition] = Field(min_length=1, max_length=MAX_WORKFLOW_STEPS)
+
+    @field_validator("inputs")
+    @classmethod
+    def _input_names(
+        cls, value: dict[str, InputFieldSpec] | None
+    ) -> dict[str, InputFieldSpec] | None:
+        if value is None:
+            return None
+        if not 1 <= len(value) <= MAX_DECLARED_INPUTS:
+            raise ValueError(f"declare 1-{MAX_DECLARED_INPUTS} inputs (or omit)")
+        bad = [k for k in value if not re.match(INPUT_NAME_PATTERN, k)]
+        if bad:
+            raise ValueError(f"invalid input name(s): {', '.join(sorted(bad))}")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optionals(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if data.get("inputs") is None:
+            data.pop("inputs", None)
+        return data
 
 
 @dataclass(frozen=True)
@@ -54,9 +199,74 @@ class DefinitionValidationError(Exception):
 
 
 class InputValidationError(Exception):
-    def __init__(self, errors: list[dict[str, Any]]):
-        super().__init__(f"{len(errors)} input validation error(s)")
+    def __init__(self, errors: Sequence[Mapping[str, Any]], message: str | None = None):
+        super().__init__(message or f"{len(errors)} input validation error(s)")
         self.errors = errors
+        self.message = message
+
+
+# ------------------------------------------------------------ declared inputs
+
+_Text = Annotated[str, AfterValidator(no_control_chars)]
+
+
+def _annotation(spec: InputFieldSpec) -> Any:
+    limit = spec.max_length or MAX_INPUT_STRING_CHARS
+    if spec.type == "string":
+        return Annotated[_Text, Field(min_length=1, max_length=limit)]
+    if spec.type == "string_list":
+        item = Annotated[_Text, Field(min_length=1, max_length=limit)]
+        return Annotated[list[item], Field(max_length=MAX_INPUT_LIST_ITEMS)]  # type: ignore[valid-type]
+    if spec.type == "integer":
+        return int
+    if spec.type == "number":
+        return float
+    return bool
+
+
+class _NoInput(BaseModel):
+    """Execution input of a workflow that declares none and maps step 1."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def declared_input_model(inputs: dict[str, InputFieldSpec]) -> type[BaseModel]:
+    """A strict Pydantic model for the declared inputs (no code generation)."""
+    fields: dict[str, Any] = {}
+    for name, spec in inputs.items():
+        annotation = _annotation(spec)
+        if spec.required:
+            fields[name] = (annotation, ...)
+        else:
+            fields[name] = (annotation | None, None)
+    return create_model(  # type: ignore[call-overload,no-any-return]
+        "WorkflowInputs",
+        __config__=ConfigDict(extra="forbid", str_strip_whitespace=True, strict=False),
+        **fields,
+    )
+
+
+def execution_input_model(
+    definition: WorkflowDefinition, first: RegisteredActivity
+) -> type[BaseModel]:
+    """The schema the execution input is validated against.
+
+    - declared ``inputs``             -> a model built from them
+    - first step unmapped (1.2 style) -> the first activity's input model
+    - first step mapped, no inputs    -> an empty object
+    """
+    if definition.inputs is not None:
+        return declared_input_model(definition.inputs)
+    if definition.steps[0].input is None:
+        return first.input_model
+    return _NoInput
+
+
+# ----------------------------------------------------------------- validation
+
+
+def _lookup(step: StepDefinition) -> RegisteredActivity | None:
+    return get_activity(step.activity, step.version)
 
 
 def resolve_definition(definition: WorkflowDefinition) -> list[RegisteredActivity]:
@@ -76,33 +286,94 @@ def resolve_definition(definition: WorkflowDefinition) -> list[RegisteredActivit
             )
         seen_ids.add(step.id)
 
-        registered = ACTIVITY_REGISTRY.get(step.activity)
+        registered = _lookup(step)
         if registered is None:
+            if step.activity in ACTIVITY_REGISTRY:
+                versions = sorted(
+                    v for (n, v) in ACTIVITY_VERSIONS if n == step.activity
+                )
+                issues.append(
+                    DefinitionIssue(
+                        f"steps[{i}].version",
+                        "unknown_activity_version",
+                        f"Activity {step.activity!r} has no version {step.version}. "
+                        f"Available: {', '.join(map(str, versions))}",
+                    )
+                )
+            else:
+                issues.append(
+                    DefinitionIssue(
+                        f"steps[{i}].activity",
+                        "unknown_activity",
+                        f"Unknown activity {step.activity!r}. "
+                        f"Allowed: {', '.join(sorted(ACTIVITY_REGISTRY))}",
+                    )
+                )
+        elif registered.side_effects in DISABLED_SIDE_EFFECTS:
             issues.append(
                 DefinitionIssue(
                     f"steps[{i}].activity",
-                    "unknown_activity",
-                    f"Unknown activity {step.activity!r}. "
-                    f"Allowed: {', '.join(sorted(ACTIVITY_REGISTRY))}",
+                    "side_effects_disabled",
+                    f"Activity {step.activity!r} has external side effects, which "
+                    "are disabled until idempotency and authorization exist",
                 )
             )
         resolved.append(registered)
 
-    for i in range(1, len(resolved)):
-        prev, current = resolved[i - 1], resolved[i]
-        if prev is None or current is None:
-            continue  # already reported as unknown
-        if current.input_model is not prev.output_model:
-            issues.append(
-                DefinitionIssue(
-                    f"steps[{i}].activity",
-                    "incompatible_steps",
-                    f"Activity {current.name!r} expects "
-                    f"{current.input_model.__name__}, but step "
-                    f"{definition.steps[i - 1].id!r} ({prev.name}) outputs "
-                    f"{prev.output_model.__name__}",
-                )
+    first = resolved[0]
+    if definition.inputs is not None and definition.steps[0].input is None:
+        issues.append(
+            DefinitionIssue(
+                "steps[0].input",
+                "first_step_input_required",
+                "When 'inputs' are declared, the first step must map them with "
+                '\'input\' (e.g. {"company_name": "$input.company"})',
             )
+        )
+        input_shape: Shape | None = None
+    elif definition.inputs is not None:
+        input_shape = Shape("object", model=declared_input_model(definition.inputs))
+    elif definition.steps[0].input is None and first is not None:
+        input_shape = Shape("object", model=first.input_model)
+    else:
+        input_shape = None  # $input references are reported as undeclared
+
+    all_ids = [s.id for s in definition.steps]
+    for i, (step, current) in enumerate(zip(definition.steps, resolved, strict=True)):
+        if current is None:
+            continue  # already reported
+        if step.input is None:
+            if i == 0:
+                continue  # receives the execution input (validated at start)
+            prev = resolved[i - 1]
+            if prev is not None and current.input_model is not prev.output_model:
+                issues.append(
+                    DefinitionIssue(
+                        f"steps[{i}].activity",
+                        "incompatible_steps",
+                        f"Activity {current.name!r} expects "
+                        f"{current.input_model.__name__}, but step "
+                        f"{definition.steps[i - 1].id!r} ({prev.name}) outputs "
+                        f"{prev.output_model.__name__}. Map its input explicitly "
+                        "with 'input' to combine earlier outputs.",
+                    )
+                )
+            continue
+
+        prior_outputs = {
+            s.id: a.output_model
+            for s, a in zip(definition.steps[:i], resolved[:i], strict=True)
+            if a is not None
+        }
+        for problem in check_mapping(
+            step.input,
+            target_model=current.input_model,
+            input_shape=input_shape,
+            prior_outputs=prior_outputs,
+            later_steps=set(all_ids[i:]),
+        ):
+            loc = f"steps[{i}].input" + (f".{problem.field}" if problem.field else "")
+            issues.append(DefinitionIssue(loc, problem.code, problem.message))
 
     if issues:
         raise DefinitionValidationError(issues)
@@ -134,18 +405,74 @@ def build_snapshot(
                     act.retry_maximum_interval.total_seconds()
                 ),
                 retry_max_attempts=act.retry_max_attempts,
+                activity_version=act.version,
+                category=act.category,
+                # Deep copy via JSON: the snapshot must not alias the request.
+                input_mapping=(
+                    json.loads(json.dumps(step.input))
+                    if step.input is not None
+                    else None
+                ),
+                non_retryable_error_types=(
+                    list(act.non_retryable_errors)
+                    if act.non_retryable_errors is not None
+                    else None
+                ),
+                retry_backoff_coefficient=act.retry_backoff_coefficient,
             )
             for step, act in zip(definition.steps, activities, strict=True)
         ],
+        inputs=(
+            {k: v.model_dump(mode="json") for k, v in definition.inputs.items()}
+            if definition.inputs is not None
+            else None
+        ),
+        snapshot_version=SNAPSHOT_VERSION,
     )
 
 
-def validate_initial_input(first: RegisteredActivity, payload: Any) -> dict[str, Any]:
-    """Validate the execution input against the first step; return it normalised."""
+def _validate(model: type[BaseModel], payload: Any) -> dict[str, Any]:
+    size = _json_size(payload)
+    if size > MAX_EXECUTION_INPUT_BYTES:
+        raise InputValidationError(
+            [
+                {
+                    "type": "payload_too_large",
+                    "loc": [],
+                    "msg": f"Input is {size} bytes; the limit is "
+                    f"{MAX_EXECUTION_INPUT_BYTES}. Store large artifacts "
+                    "externally and pass a reference.",
+                }
+            ],
+            message="Execution input is too large",
+        )
     try:
-        model = first.input_model.model_validate(payload)
+        validated = model.model_validate(payload)
     except ValidationError as err:
         raise InputValidationError(
             err.errors(include_url=False, include_input=False)
         ) from None
-    return model.model_dump(mode="json")
+    return validated.model_dump(mode="json")
+
+
+def validate_initial_input(first: RegisteredActivity, payload: Any) -> dict[str, Any]:
+    """Validate the execution input against the first step; return it normalised."""
+    return _validate(first.input_model, payload)
+
+
+def validate_execution_input(
+    definition: WorkflowDefinition, first: RegisteredActivity, payload: Any
+) -> dict[str, Any]:
+    """Validate the execution input; return it normalised."""
+    return _validate(execution_input_model(definition, first), payload)
+
+
+def describe_input_schema(
+    definition: WorkflowDefinition, first: RegisteredActivity
+) -> str:
+    model = execution_input_model(definition, first)
+    if definition.inputs is not None:
+        return "the workflow's declared inputs"
+    if model is _NoInput:
+        return "an empty object (this workflow declares no inputs)"
+    return f"the first step's schema ({model.__name__})"

@@ -40,6 +40,41 @@ def no_simulated_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DYNAMIC_STEP_DELAY_SECONDS", "0")
 
 
+_AI_TEST_ENV = {
+    # Paid / external providers are mocked by default, whatever a developer's
+    # .env says (environment variables take precedence over .env).
+    "LLM_PROVIDER": "mock",
+    "RAG_PROVIDER": "mock",
+    "SEARCH_PROVIDER": "mock",
+    "OPENAI_API_KEY": "",
+    "TAVILY_API_KEY": "",
+    "RAG_SERVICE_TOKEN": "",
+    "RAG_SERVICE_URL": "http://localhost:8000",
+    "LLM_MODEL": "test-model",
+    "LLM_REPORT_MODEL": "",
+    "LLM_TIMEOUT_SECONDS": "45",
+    "RAG_TIMEOUT_SECONDS": "30",
+    "SEARCH_TIMEOUT_SECONDS": "10",
+    "SEARCH_MAX_RESULTS": "5",
+    "AGENT_MAX_REFINEMENTS": "2",
+    "AGENT_MAX_TOOL_CALLS": "8",
+    "AGENT_RECURSION_LIMIT": "25",
+    "AGENT_TIMEOUT_SECONDS": "150",
+}
+
+
+@pytest.fixture(autouse=True)
+def mocked_ai_providers(monkeypatch: pytest.MonkeyPatch):
+    """Force mock AI providers and fresh settings for every test."""
+    from app.integrations.settings import get_ai_settings
+
+    for key, value in _AI_TEST_ENV.items():
+        monkeypatch.setenv(key, value)
+    get_ai_settings.cache_clear()
+    yield
+    get_ai_settings.cache_clear()
+
+
 # --------------------------------------------------------------------- Temporal
 
 

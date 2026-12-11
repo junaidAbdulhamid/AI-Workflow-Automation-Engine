@@ -21,7 +21,8 @@ from app.activities.research import (
     validate_delay_settings,
 )
 from app.config import TemporalSettings
-from app.registry.activities import worker_activities
+from app.integrations.settings import get_ai_settings
+from app.registry.activities import runtime_config_problems, worker_activities
 from app.temporal.client import get_client
 from app.workflows.dynamic_workflow import DynamicWorkflow
 from app.workflows.research_workflow import ResearchWorkflow
@@ -33,7 +34,8 @@ def build_worker(client: Client, task_queue: str) -> Worker:
     return Worker(
         client,
         task_queue=task_queue,
-        # Module 1.1's ResearchWorkflow plus the registry-driven DynamicWorkflow.
+        # Module 1.1's ResearchWorkflow plus the registry-driven DynamicWorkflow
+        # (whose activities, simulated and AI, all come from the registry).
         workflows=[ResearchWorkflow, DynamicWorkflow],
         activities=[research_company, generate_report, *worker_activities()],
         # On shutdown, give in-flight activities this long to finish before
@@ -53,6 +55,21 @@ async def main() -> int:
     except ValueError as err:
         logger.error("Invalid configuration: %s", err)
         return 1
+    # AI integrations: missing credentials, unsafe RAG URL, or provider
+    # timeouts longer than the activity timeouts that wrap them.
+    problems = runtime_config_problems()
+    if problems:
+        for problem in problems:
+            logger.error("Invalid AI configuration: %s", problem)
+        return 1
+    ai = get_ai_settings()
+    logger.info(
+        "AI providers: llm=%s (model %s), rag=%s, search=%s",
+        ai.llm_provider,
+        ai.llm_model,
+        ai.rag_provider,
+        ai.search_provider,
+    )
     try:
         client = await get_client(settings)
     except RuntimeError as err:

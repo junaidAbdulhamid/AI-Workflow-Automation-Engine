@@ -1,0 +1,74 @@
+{
+  "name": "ai-company-research",
+  "definition": {
+    "inputs": {
+      "company": {
+        "type": "string",
+        "max_length": 200,
+        "description": "Company or topic to research"
+      },
+      "questions": {
+        "type": "string_list",
+        "max_length": 300,
+        "description": "Focus questions for the agent (may be empty)"
+      },
+      "internal_question": {
+        "type": "string",
+        "max_length": 2000,
+        "description": "Question for the internal Agentic RAG knowledge base"
+      }
+    },
+    "steps": [
+      {
+        "id": "research",
+        "activity": "agent.research",
+        "version": 1,
+        "input": {
+          "topic": "$input.company",
+          "questions": "$input.questions",
+          "use_web": true,
+          "use_rag": false,
+          "min_sources": 3
+        }
+      },
+      {
+        "id": "knowledge",
+        "activity": "rag.query",
+        "version": 1,
+        "input": {
+          "question": "$input.internal_question"
+        }
+      },
+      {
+        "id": "report",
+        "activity": "llm.generate_report",
+        "version": 1,
+        "input": {
+          "topic": "$input.company",
+          "findings": "$steps.research.findings",
+          "analysis": "$steps.research.analysis",
+          "sources": "$steps.research.sources",
+          "rag_answer": "$steps.knowledge.answer",
+          "rag_citations": "$steps.knowledge.citations",
+          "audience": "executive",
+          "max_words": 600
+        }
+      },
+      {
+        "id": "validate",
+        "activity": "report.validate",
+        "version": 1,
+        "input": {
+          "report": "$steps.report",
+          "min_sections": 2,
+          "require_citations": true
+        }
+      }
+    ]
+  },
+  "example_input": {
+    "company": "Acme Corp",
+    "questions": ["What products does it sell?"],
+    "internal_question": "What do our internal documents say about Acme Corp?"
+  }
+}

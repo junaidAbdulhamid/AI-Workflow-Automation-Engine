@@ -4,6 +4,14 @@ Replay safety: the only inputs are the snapshot and initial input (both in the
 event history), steps run in list order, and activities are referenced by the
 Temporal type names frozen in the snapshot. No I/O, clock, randomness or
 registry lookups happen here.
+
+Module 1.3 added input mapping. A step whose snapshot has no
+``input_mapping`` (every Module 1.2 snapshot) still receives the previous
+step's output, and its retry policy is built exactly as before, so in-flight
+1.2 executions replay to identical commands without a patch marker
+(verified by tests/test_replay_compat.py against a recorded 1.2 history).
+Mapping resolution is a pure function of workflow state, so it is
+deterministic on replay.
 """
 
 from __future__ import annotations
@@ -27,15 +35,25 @@ with workflow.unsafe.imports_passed_through():
         StepResult,
         StepSnapshot,
     )
+    from app.workflows.mapping import (
+        INPUT_MAPPING_ERROR,
+        MappingResolutionError,
+        resolve_mapping,
+    )
 
 
 def _retry_policy(step: StepSnapshot) -> RetryPolicy:
+    non_retryable = (
+        step.non_retryable_error_types
+        if step.non_retryable_error_types is not None
+        else list(NON_RETRYABLE_ACTIVITY_ERRORS)
+    )
     return RetryPolicy(
         initial_interval=timedelta(seconds=step.retry_initial_interval_seconds),
-        backoff_coefficient=2.0,
+        backoff_coefficient=step.retry_backoff_coefficient,
         maximum_interval=timedelta(seconds=step.retry_maximum_interval_seconds),
         maximum_attempts=step.retry_max_attempts,
-        non_retryable_error_types=list(NON_RETRYABLE_ACTIVITY_ERRORS),
+        non_retryable_error_types=list(non_retryable),
     )
 
 
@@ -71,11 +89,29 @@ class DynamicWorkflow:
 
         payload: dict[str, Any] = input.input
         results: list[StepResult] = []
+        outputs: dict[str, dict[str, Any]] = {}
         for step in steps:
+            step_input = payload
+            if step.input_mapping is not None:
+                try:
+                    step_input = resolve_mapping(
+                        step.input_mapping, initial=input.input, outputs=outputs
+                    )
+                except MappingResolutionError as err:
+                    raise ApplicationError(
+                        f"Step '{step.id}' ({step.activity}) input mapping "
+                        f"failed: {err}",
+                        {
+                            "failed_step": step.id,
+                            "completed_steps": [asdict(r) for r in results],
+                        },
+                        type=INPUT_MAPPING_ERROR,
+                        non_retryable=True,
+                    ) from None
             try:
                 payload = await workflow.execute_activity(
                     step.activity_type,
-                    payload,
+                    step_input,
                     result_type=dict,
                     activity_id=step.id,
                     start_to_close_timeout=timedelta(
@@ -101,6 +137,7 @@ class DynamicWorkflow:
                     type=STEP_FAILED_ERROR,
                     non_retryable=True,
                 ) from err
+            outputs[step.id] = payload
             results.append(
                 StepResult(step_id=step.id, activity=step.activity, output=payload)
             )

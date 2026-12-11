@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from starlette.responses import Response
 
 from app.api.errors import error_response, install_error_handlers
-from app.api.routes import executions, workflows
+from app.api.routes import activities, executions, workflows
 from app.db.session import create_engine, create_session_factory
 from app.settings import AppSettings, get_settings
 from app.temporal.client import get_client
@@ -86,6 +86,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app.include_router(workflows.router)
     app.include_router(executions.router)
+    app.include_router(activities.router)
     return app
 
 

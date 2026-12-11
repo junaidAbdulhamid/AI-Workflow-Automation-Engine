@@ -58,7 +58,10 @@ class ExecuteRequest(BaseModel):
 
     input: dict[str, Any] = Field(
         default_factory=dict,
-        description="Initial input; validated against the first step's schema.",
+        description=(
+            "Execution input; validated against the definition's declared "
+            "'inputs', or the first step's schema if it declares none."
+        ),
     )
 
 
@@ -111,6 +114,26 @@ class ExecutionErrorOut(BaseModel):
     type: str
     message: str | None
     details: Any = None
+
+
+class ActivityOut(BaseModel):
+    name: str
+    version: int
+    latest: bool
+    activity_type: str
+    category: str
+    description: str
+    permissions: list[str]
+    side_effects: str
+    start_to_close_seconds: float
+    heartbeat_seconds: float | None
+    retry: dict[str, Any]
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+
+
+class ActivityList(BaseModel):
+    items: list[ActivityOut]
 
 
 class ExecutionResultOut(BaseModel):

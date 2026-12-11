@@ -6,6 +6,11 @@ workflow therefore never consults the registry, so registry changes cannot
 alter an in-flight or replaying execution.
 
 Plain dataclasses only: this module is imported by workflow code.
+
+Compatibility: fields added after Module 1.2 all have defaults, and their
+defaults reproduce 1.2 behaviour exactly (no mapping -> previous output is
+the next input; no frozen error list -> the 1.2 constant). Snapshots stored
+by 1.2 therefore load unchanged and replay to the same commands.
 """
 
 from __future__ import annotations
@@ -37,6 +42,14 @@ class StepSnapshot:
     retry_initial_interval_seconds: float
     retry_maximum_interval_seconds: float
     retry_max_attempts: int
+    # ---- Module 1.3 additions (defaults == Module 1.2 behaviour) ----
+    activity_version: int = 1
+    category: str = "simulated"
+    # Field -> reference/literal; None means "previous step's output".
+    input_mapping: dict[str, Any] | None = None
+    # Error types the retry policy must never retry; None -> legacy constant.
+    non_retryable_error_types: list[str] | None = None
+    retry_backoff_coefficient: float = 2.0
 
 
 @dataclass
@@ -45,6 +58,9 @@ class DefinitionSnapshot:
     workflow_name: str
     workflow_version: int
     steps: list[StepSnapshot] = field(default_factory=list)
+    # Declared execution inputs (Module 1.3), recorded for audit.
+    inputs: dict[str, Any] | None = None
+    snapshot_version: int = 1
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DefinitionSnapshot:
@@ -53,6 +69,8 @@ class DefinitionSnapshot:
             workflow_name=data["workflow_name"],
             workflow_version=data["workflow_version"],
             steps=[StepSnapshot(**step) for step in data["steps"]],
+            inputs=data.get("inputs"),
+            snapshot_version=data.get("snapshot_version", 1),
         )
 
 

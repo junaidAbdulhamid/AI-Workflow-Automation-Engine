@@ -52,13 +52,14 @@ from app.db.models import (
     START_STARTED,
     ExecutionRecord,
 )
-from app.registry.activities import ACTIVITY_REGISTRY
+from app.registry.activities import get_activity
 from app.registry.definitions import (
     DefinitionValidationError,
     InputValidationError,
     WorkflowDefinition,
     build_snapshot,
-    validate_initial_input,
+    describe_input_schema,
+    validate_execution_input,
 )
 from app.services import workflow_service
 from app.services.errors import (
@@ -213,13 +214,17 @@ class ExecutionService:
                 ],
             ) from None
 
-        first = ACTIVITY_REGISTRY[snapshot.steps[0].activity]
+        definition = WorkflowDefinition.model_validate(workflow.definition)
+        first = get_activity(
+            snapshot.steps[0].activity, snapshot.steps[0].activity_version
+        )
+        assert first is not None  # build_snapshot resolved it
         try:
-            normalised_input = validate_initial_input(first, raw_input)
+            normalised_input = validate_execution_input(definition, first, raw_input)
         except InputValidationError as err:
             raise InputInvalidError(
-                f"Input does not match the first step's schema "
-                f"({first.input_model.__name__})",
+                err.message
+                or f"Input does not match {describe_input_schema(definition, first)}",
                 err.errors,
             ) from None
 
