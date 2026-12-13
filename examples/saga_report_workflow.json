@@ -1,0 +1,64 @@
+{
+  "name": "summarise-save-notify",
+  "description": "Module 2.1 Saga example: summarise text, store the summary (compensation: delete it), e-mail it through the MOCK provider (compensation: send a correction). If a later step fails or the execution is cancelled, completed side effects are compensated in reverse order.",
+  "definition": {
+    "inputs": {
+      "text": {
+        "type": "string",
+        "max_length": 5000
+      },
+      "title": {
+        "type": "string",
+        "max_length": 200
+      },
+      "recipient": {
+        "type": "string",
+        "max_length": 254
+      }
+    },
+    "steps": [
+      {
+        "id": "summary",
+        "activity": "llm.summarize",
+        "input": {
+          "text": "$input.text",
+          "max_words": 30
+        }
+      },
+      {
+        "id": "save",
+        "activity": "records.save_report",
+        "input": {
+          "title": "$input.title",
+          "body": "$steps.summary.summary"
+        },
+        "compensation": {
+          "activity": "records.delete_report"
+        }
+      },
+      {
+        "id": "notify",
+        "activity": "notify.send_email",
+        "input": {
+          "to": "$input.recipient",
+          "subject": "$input.title",
+          "body": "$steps.summary.summary"
+        },
+        "compensation": {
+          "activity": "notify.send_correction",
+          "version": 1
+        }
+      }
+    ]
+  },
+  "example_input": {
+    "text": "Acme Corp grew revenue 12% year over year while reducing operating costs. The company opened two new plants and expects demand to stay strong.",
+    "title": "Acme quarterly note",
+    "recipient": "ops@example.com"
+  },
+  "failing_input": {
+    "text": "Acme Corp grew revenue 12% year over year.",
+    "title": "Acme quarterly note",
+    "recipient": "not-an-address"
+  }
+}

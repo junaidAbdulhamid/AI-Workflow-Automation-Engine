@@ -50,6 +50,15 @@ class AISettings(BaseSettings):
     agent_recursion_limit: int = Field(default=25, ge=5, le=50)
     agent_timeout_seconds: float = Field(default=150.0, gt=0, le=600)
 
+    # ------------------------------------------------ Module 2.1 additions
+    # Notifications are mock-only: there is no real e-mail implementation.
+    # "disabled" makes notification steps fail with UnsupportedOperation.
+    notify_provider: Literal["mock", "disabled"] = "mock"
+    notify_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # Simulated per-item work in llm.summarize_batch, so a worker can be
+    # killed mid-batch in the crash-recovery experiment. 0 in tests.
+    batch_item_delay_seconds: float = Field(default=0.0, ge=0, le=10)
+
     @field_validator(
         "openai_api_key",
         "rag_service_token",

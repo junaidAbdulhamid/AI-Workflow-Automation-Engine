@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest_asyncio
 
+from app.registry.definitions import SNAPSHOT_VERSION
+
 from .test_api_executions import TERMINAL, wait_for_status
 
 EXAMPLE = json.loads(
@@ -65,7 +67,7 @@ async def test_example_ai_workflow_runs_end_to_end(http_api):
         assert started.status_code == 202, started.text
         execution = started.json()
         snapshot = execution["definition_snapshot"]
-        assert snapshot["snapshot_version"] == 2
+        assert snapshot["snapshot_version"] == SNAPSHOT_VERSION
         assert (
             snapshot["steps"][2]["input_mapping"]["sources"]
             == "$steps.research.sources"

@@ -1,0 +1,65 @@
+{
+  "name": "batch-summary",
+  "description": "Module 2.1 crash-recovery example: llm.summarize_batch persists each summary and heartbeats its progress, so a retry after a worker crash resumes where the last attempt stopped.",
+  "definition": {
+    "steps": [
+      {
+        "id": "batch",
+        "activity": "llm.summarize_batch"
+      }
+    ]
+  },
+  "example_input": {
+    "documents": [
+      {
+        "id": "doc-1",
+        "text": "Document 1: the supplier delivered order 101 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-2",
+        "text": "Document 2: the supplier delivered order 102 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-3",
+        "text": "Document 3: the supplier delivered order 103 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-4",
+        "text": "Document 4: the supplier delivered order 104 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-5",
+        "text": "Document 5: the supplier delivered order 105 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-6",
+        "text": "Document 6: the supplier delivered order 106 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-7",
+        "text": "Document 7: the supplier delivered order 107 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-8",
+        "text": "Document 8: the supplier delivered order 108 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-9",
+        "text": "Document 9: the supplier delivered order 109 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-10",
+        "text": "Document 10: the supplier delivered order 110 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-11",
+        "text": "Document 11: the supplier delivered order 111 on time and reported steady quality metrics for the quarter."
+      },
+      {
+        "id": "doc-12",
+        "text": "Document 12: the supplier delivered order 112 on time and reported steady quality metrics for the quarter."
+      }
+    ],
+    "max_words": 30
+  }
+}

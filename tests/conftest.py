@@ -60,6 +60,10 @@ _AI_TEST_ENV = {
     "AGENT_MAX_TOOL_CALLS": "8",
     "AGENT_RECURSION_LIMIT": "25",
     "AGENT_TIMEOUT_SECONDS": "150",
+    # Module 2.1: notifications are mock-only anyway; no simulated delays.
+    "NOTIFY_PROVIDER": "mock",
+    "NOTIFY_TIMEOUT_SECONDS": "10",
+    "BATCH_ITEM_DELAY_SECONDS": "0",
 }
 
 
@@ -73,6 +77,16 @@ def mocked_ai_providers(monkeypatch: pytest.MonkeyPatch):
     get_ai_settings.cache_clear()
     yield
     get_ai_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def reset_mock_email():
+    """The mock e-mail provider is process-wide: start every test empty."""
+    from app.integrations.notify import MOCK_EMAIL
+
+    MOCK_EMAIL.reset()
+    yield
+    MOCK_EMAIL.reset()
 
 
 # --------------------------------------------------------------------- Temporal
@@ -151,8 +165,25 @@ async def db_engine() -> AsyncIterator[AsyncEngine]:
 @pytest_asyncio.fixture
 async def db(db_engine: AsyncEngine) -> AsyncEngine:
     async with db_engine.begin() as conn:
-        await conn.execute(text("TRUNCATE executions, workflows CASCADE"))
+        await conn.execute(
+            text(
+                "TRUNCATE executions, workflows, operation_ledger, "
+                "activity_checkpoints, saved_reports CASCADE"
+            )
+        )
     return db_engine
+
+
+@pytest_asyncio.fixture
+async def activity_db(db: AsyncEngine) -> AsyncIterator[AsyncEngine]:
+    """Point activities' persistence at the (truncated) test database."""
+    from app.activities import persistence
+
+    persistence.configure(db)
+    try:
+        yield db
+    finally:
+        persistence.configure(None)
 
 
 # ------------------------------------------------------------------------- API

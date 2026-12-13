@@ -6,7 +6,9 @@ An AI automation engine powered by [Temporal](https://temporal.io). It gives AI 
 - **Module 1.2: Workflow Execution Engine.** A FastAPI and PostgreSQL service for creating workflow definitions from allowlisted activities. A generic `DynamicWorkflow` runs them asynchronously on Temporal, and the API reports their status and results. [Jump to Module 1.2](#module-12-workflow-execution-engine).
 - **Module 1.3: AI Agent Integration.** LLM activities (OpenAI async SDK), a bounded LangGraph research agent, an HTTP client for the Agentic RAG service, an approved web-search tool, a versioned activity registry, and `$input` / `$steps` input mapping between steps. [Jump to Module 1.3](#module-13-ai-agent-integration).
 
-Modules 1.1 and 1.2 use simulated activities only. Module 1.3's AI activities default to deterministic **mock** providers, so nothing paid or external runs until you switch a provider on in `.env`.
+- **Module 2.1: Failure Recovery and Fault Tolerance.** Versioned retry and timeout policies, an error catalog that classifies every failure, reusable heartbeats with checkpointed resume, an idempotency ledger in PostgreSQL, and Saga compensation in `DynamicWorkflow`. [Jump to Module 2.1](#module-21-failure-recovery-and-fault-tolerance).
+
+Modules 1.1 and 1.2 use simulated activities only. Module 1.3's AI activities default to deterministic **mock** providers, so nothing paid or external runs until you switch a provider on in `.env`. Module 2.1's notification activity has **only** a mock provider: no real e-mail can be sent.
 
 ---
 
@@ -682,3 +684,345 @@ Things to try:
 - Mock providers are deterministic stand-ins. They exercise the plumbing, not model quality.
 - Steps still run sequentially. There's no parallel execution, branching or human approval yet.
 - Static type checks are coarse (JSON shapes and model identity). Value constraints such as lengths are enforced by each activity at run time.
+
+---
+
+# Module 2.1: Failure Recovery and Fault Tolerance
+
+Module 2.1 makes failure handling explicit and testable across dynamically configured workflows. Each failure is classified as retryable or not, and each step's retries and timeouts come from a named, versioned policy frozen into the execution snapshot. Long-running work heartbeats and resumes from persisted checkpoints. Side effects are deduplicated through a PostgreSQL ledger, and completed side effects are compensated in reverse order (Saga) when a later step fails or the execution is cancelled.
+
+The API, the database schema of existing tables, and Module 1.2/1.3 definitions are unchanged. In-flight 1.2 and 1.3 executions replay against the new workflow code; this is tested against recorded histories.
+
+## Architecture
+
+```
+ definition (+ optional per-step "compensation")
+        │  POST /workflows ─► definitions.py: compensation must be registered
+        ▼                     for the step's activity; compensations can't be steps
+ build_snapshot  (snapshot_version 3, immutable, stored in PostgreSQL + history)
+   per step:  activity type · retry policy id + values · timeout policy id + values
+              (start_to_close, schedule_to_close, schedule_to_start, heartbeat)
+              cancellation mode · no-effect error types · resolved compensation
+        │
+        ▼
+ ┌──────────────────────── DynamicWorkflow (deterministic) ────────────────────────┐
+ │ for step in steps:                                                              │
+ │    execute_activity(step, **frozen options)  ── Temporal retries (only layer)   │
+ │    ok           → if compensable: push (step, "completed")                      │
+ │    failed       → if compensable and not provably effect-free:                  │
+ │                   push (step, "ambiguous"); compensate; fail with details       │
+ │    cancelled    → push (step, "ambiguous") if compensable; compensate; CANCELED │
+ │ compensate: pop in reverse, each with its own bounded retry policy,             │
+ │             continue past failures → COMPENSATED / PARTIALLY_ / COMPENSATION_FAILED│
+ └─────────────────────────────────────────────────────────────────────────────────┘
+        │ activities (worker)
+        ▼
+ heartbeat.py   periodic heartbeats that re-send the latest progress; cleanup on exit
+ idempotency.py operation key = <workflow id>/<activity id>; ledger claim (row lock)
+ PostgreSQL     operation_ledger · activity_checkpoints · saved_reports
+ mock e-mail    idempotency keys · lookup · injected faults (lost acknowledgements)
+```
+
+| Concern | Files |
+|---|---|
+| Retry/timeout policies (named, versioned, validated) | [app/registry/policies.py](app/registry/policies.py) |
+| Error catalog (classification) | [app/registry/errors.py](app/registry/errors.py), [app/integrations/errors.py](app/integrations/errors.py) |
+| Registry (policies, compensation pairs, side-effect gate, self-validation) | [app/registry/activities.py](app/registry/activities.py) |
+| Definition schema, compensation validation, snapshot v3 | [app/registry/definitions.py](app/registry/definitions.py), [app/workflows/dynamic_types.py](app/workflows/dynamic_types.py) |
+| Workflow: frozen options, cancellation, Saga | [app/workflows/dynamic_workflow.py](app/workflows/dynamic_workflow.py) |
+| Heartbeat utilities | [app/activities/heartbeat.py](app/activities/heartbeat.py) |
+| Operation identity and ledger | [app/activities/idempotency.py](app/activities/idempotency.py), [app/activities/persistence.py](app/activities/persistence.py) |
+| Checkpointed batch activity | [app/activities/batch.py](app/activities/batch.py) |
+| DB side effect + compensation | [app/activities/records.py](app/activities/records.py) |
+| External side effect (mock e-mail) + compensation | [app/activities/notify.py](app/activities/notify.py), [app/integrations/notify.py](app/integrations/notify.py) |
+| Migration | [migrations/versions/20261211_7b1c2e9a4f05_failure_recovery_tables.py](migrations/versions/20261211_7b1c2e9a4f05_failure_recovery_tables.py) |
+| Examples | [examples/saga_report_workflow.json](examples/saga_report_workflow.json), [examples/batch_summary_workflow.json](examples/batch_summary_workflow.json) |
+| Manual crash experiment | [scripts/crash_recovery_demo.py](scripts/crash_recovery_demo.py) |
+
+## Failure classification
+
+Every error type an activity can raise is listed in the error catalog with a category and a retry decision. Registry entries build their frozen `non_retryable_error_types` from it, and the registry refuses to load if any entry freezes a retryable type. The frozen list is what Temporal enforces, so the classification holds even when an error is raised without `non_retryable=True`.
+
+| Category | Retry | Examples |
+|---|---|---|
+| `transient` | yes, with backoff | `TransientServiceError` (connection reset, DB connection lost), `LLMUnavailable`, `RAGUnavailable`, HTTP 5xx |
+| `timeout` | yes | `LLMTimeout`, `RAGTimeout`, `NotifyTimeout`, `AgentTimeout` |
+| `rate_limited` | yes, honouring `Retry-After` (≤ 60s) as the next retry delay | `LLMRateLimited`, `RAGRateLimited`, `SearchRateLimited`, `NotifyRateLimited` (HTTP 429) |
+| `quota_exhausted` | **no** | `LLMQuotaExceeded` (OpenAI 429 with code `insufficient_quota` / `billing_hard_limit_reached`), `RAGQuotaExceeded` (HTTP 402), `SearchQuotaExceeded` (Tavily 432/433) |
+| `auth` | no | `LLMAuthError`, `RAGAuthError`, `NotifyAuthError` (401/403) |
+| `invalid_input` | no | `InvalidStepInput`, `LLMRequestError` (400/404/422), `ToolInputInvalid` |
+| `unsupported` | no | `UnsupportedOperation` (e.g. `NOTIFY_PROVIDER=disabled`), `ToolNotAllowed` |
+| `config` | no | `IntegrationConfigError`, `InvalidConfigError` |
+| `limit` | no | `PayloadTooLargeError`, `AgentLimitExceeded`, `ToolBudgetExceeded` |
+| `ambiguous` | no: needs a human | `OperationOutcomeUnknown` |
+| `conflict` | no | `IdempotencyConflict` (same operation identity, different request), `OperationCompensated` |
+
+**Rate limit vs. exhausted quota.** Both usually arrive as HTTP 429 (or 402). A rate limit clears within seconds, so it is retried after the provider's `Retry-After`. An exhausted billing quota does not clear within a workflow's retry budget, so retrying only burns attempts and money; it fails at once.
+
+**Unknown exceptions** (bugs) are not reclassified. Temporal retries them within the step's bounded policy. Network and database connectivity errors raised by Module 2.1 activities are converted to `TransientServiceError`.
+
+**One retry layer.** Retries happen only in Temporal:
+- The OpenAI SDK runs with `max_retries=0`.
+- `httpx` clients never retry.
+- LangGraph nodes have no `retry_policy` (a test asserts this).
+- The agent's tool executor makes each tool call once.
+
+Otherwise retries multiply across layers: 3 SDK retries × 3 Temporal attempts = 9 billed calls for one step.
+
+## Retry and timeout policies
+
+Policies are immutable values with an ID such as `provider@v1`. Changing one means publishing `@v2` and pointing activities at it. Running executions never change, because each snapshot freezes the concrete values, with the policy ID recorded for audit. On import the registry checks these invariants for every entry:
+- 1–6 attempts, never unlimited
+- `maximum_interval ≥ initial_interval` and ≤ 2 minutes
+- `backoff ≥ 1`
+- `heartbeat < start_to_close`
+- `start_to_close ≤ schedule_to_close ≤ 30 minutes`, with room for at least one retry
+- `schedule_to_start` positive
+
+| Retry policy | Initial → max interval | Attempts | Used by |
+|---|---|---|---|
+| `standard@v1` | 1s → 10s | 3 | Module 1.2 steps, `tools.web_search` |
+| `provider@v1` | 2s → 30s | 3 | `llm.summarize`, `llm.classify`, `llm.generate_report` |
+| `rag@v1` | 2s → 20s | 3 | `rag.query` |
+| `agent@v1` | 5s → 30s | 2 | `agent.research` (each attempt re-runs the graph) |
+| `quick@v1` | 1s → 10s | 2 | `report.validate` |
+| `resumable@v1` | 2s → 30s | 5 | `llm.summarize_batch` (retries resume from checkpoints) |
+| `db-write@v1` | 1s → 15s | 5 | `records.save_report` |
+| `side-effect@v1` | 2s → 30s | 4 | `notify.send_email` (each retry reconciles first) |
+| `compensation@v1` | 1s → 30s | 6 | `records.delete_report`, `notify.send_correction` |
+
+All backoff coefficients are 2.0. The v1 values of the first five policies are exactly the Module 1.2/1.3 values.
+
+| Timeout policy | start-to-close | heartbeat | schedule-to-close | schedule-to-start |
+|---|---|---|---|---|
+| `simulated-research@v1` / `simulated-step@v1` | 30s / 15s | 5s | 120s / 60s | — |
+| `llm@v1` / `llm-report@v1` | 60s / 90s | 10s | 240s / 330s | — |
+| `agent@v1` | 180s | 15s | 420s | — |
+| `rag@v1` / `search@v1` | 45s / 20s | 10s | 180s / 90s | — |
+| `quick@v1` | 10s | — | 30s | — |
+| `batch@v1` | 300s | 6s | 900s | — |
+| `db-write@v1` | 15s | — | 90s | — |
+| `notify@v1` | 30s | — | 150s | **120s** |
+| `compensation@v1` | 30s | — | 300s | — |
+
+`GET /activities` now also returns each activity's `timeouts` (with policy ID), `retry.policy`, `role`, `compensations`, `idempotency` and `mock_only`.
+
+## Timeout semantics
+
+- **start-to-close** bounds one attempt. When it expires the attempt fails with a timeout, and the attempt is retried.
+- **schedule-to-close** bounds the step as a whole: every attempt and every backoff. When it expires the step fails, even with attempts left. It turns "N attempts" into a hard ceiling on how long one step can hold the workflow.
+- **heartbeat** is the longest allowed gap between heartbeats. It detects a dead worker long before start-to-close (e.g. 6s instead of 300s for the batch).
+- **schedule-to-start** bounds the time a task waits for a worker. It is **not retried**, so it is set only where a late start is useless. `notify.send_email` uses 120s, because a notification that sat in a queue for minutes is stale, and failing the step (then compensating) beats sending it late. A step that fails this way provably never ran, so it is not compensated.
+- **Provider request timeouts sit below activity timeouts.** The worker refuses to start unless each provider timeout is at most the activity's start-to-close minus 5s: `LLM_TIMEOUT_SECONDS` (also plus `BATCH_ITEM_DELAY_SECONDS` for the batch), `RAG_TIMEOUT_SECONDS`, `SEARCH_TIMEOUT_SECONDS`, `NOTIFY_TIMEOUT_SECONDS` and `AGENT_TIMEOUT_SECONDS`. It also requires `LLM_TIMEOUT_SECONDS < AGENT_TIMEOUT_SECONDS`. The activity therefore always gets to classify and report a slow provider itself.
+- **Agent bounds** are unchanged and still enforced in code: `AGENT_MAX_REFINEMENTS`, `AGENT_MAX_TOOL_CALLS`, the LangGraph `recursion_limit`, and a wall clock per attempt.
+
+> **A timeout does not terminate anything.** When an attempt times out, Temporal stops *waiting* for it and may start the next attempt. The timed-out attempt keeps running in its worker until it notices on its own: it learns of cancellation only through a heartbeat, and a non-heartbeating activity never does. An HTTP request it already sent, an e-mail a provider already accepted, or a database transaction already committed are not undone. This is why every side-effecting activity is idempotent. `test_heartbeat_timeout_resumes_from_details_while_zombie_runs` demonstrates the "zombie": attempt 1 is still running when attempt 2 finishes.
+
+## Cancellation
+
+- Cancelling an execution (`temporal workflow cancel --workflow-id ...`, or from the UI) cancels the step that is running.
+- For steps that heartbeat, the snapshot freezes `WAIT_CANCELLATION_COMPLETED`. The workflow waits until the activity acknowledges, so compensation starts only after the step has really stopped.
+- Activities cancel cooperatively. The heartbeat loop delivers the request, a `CancelledError` surfaces at the next `await`, `finally` blocks run, and the background heartbeat task is cancelled and awaited (`heartbeating()` guarantees this).
+- Steps that don't heartbeat can't be interrupted. The workflow then stops waiting (`TRY_CANCEL`), and the activity finishes or times out on its own.
+- Snapshots that declare compensations run them on cancellation, in reverse order, before the execution ends as `CANCELED`. The outcome is available from the `compensation` workflow query: `temporal workflow query --workflow-id <id> --type compensation`.
+- Pre-2.1 snapshots keep their old cancellation behaviour unchanged.
+
+## Heartbeats and crash recovery
+
+`app/activities/heartbeat.py` provides:
+- `heartbeating(interval, *details)`: an async context manager that heartbeats in the background, every third of the heartbeat timeout by default. Each beat re-sends the *latest* details, because a bare `activity.heartbeat()` replaces the recorded progress with nothing. The background task is cancelled and awaited on success, error or cancellation. The Module 1.3 `keep_alive` now uses it, which also fixed a bug: keep-alive beats were wiping the agent's node-name details.
+- `Heartbeater.update(*details)` records new progress and sends it at once.
+- `recorded_progress(Model)` reads `activity.info().heartbeat_details` on a retry and validates it. If nothing was recorded, or the details are malformed, it returns `None` and the caller starts from durable state.
+
+**`llm.summarize_batch` (checkpointed resume):**
+1. It writes each document's summary to `activity_checkpoints` (keyed by operation identity and item index) **before** the heartbeat that reports the item done. Recorded progress therefore never runs ahead of stored results.
+2. A retry reads the recorded `next_index`, loads the checkpoints below it, and continues. It trusts only a contiguous prefix that is actually stored. If the details point past a missing checkpoint, it restarts at the gap.
+3. Recorded progress can **lag** the checkpoints: the SDK sends heartbeats at most every 0.8 × the heartbeat timeout, and a crash can land between a write and the next send. Items after the recorded index are then processed again (their LLM call is repeated: at-least-once), but the checkpoint insert is `ON CONFLICT DO NOTHING`, so the output keeps the first stored result.
+
+**What heartbeat details do not do:**
+- They do **not** restore LangGraph state. `agent.research` heartbeats name the current node for diagnosis only, and a retried agent still runs its graph from the start (see Module 1.3, "Activity-level recovery vs. node-level checkpointing").
+- They are not a state store. Keep them small: the batch records `{"next_index", "total"}`, and the results live in PostgreSQL.
+
+## Idempotency
+
+**Operation identity.** `operation_key()` is `<workflow id>/<activity id>`:
+- The workflow ID is `dynamic-execution-<execution id>`.
+- DynamicWorkflow uses the step ID as the activity ID, and `compensate-<step id>` for a compensation.
+- The key is identical on every retry of the same step and differs for every other step or execution.
+- It ignores the attempt number and run ID. A reset run with a *changed* request hits `IdempotencyConflict` instead of silently doing something different.
+
+**Ledger** (`operation_ledger`, primary key `operation_key`):
+- `claim()` inserts the row if missing (`ON CONFLICT DO NOTHING`), then locks it (`SELECT … FOR UPDATE`).
+- Concurrent attempts of one operation therefore serialise. That includes a timed-out zombie and its retry.
+- Status is one of `pending`, `succeeded`, `failed`, `unknown` or `compensated`.
+
+| Kind of side effect | Guarantee | How |
+|---|---|---|
+| Own database (`records.save_report`) | **Effectively once.** A retry, a concurrent attempt or a crash at any point never duplicates the row or leaves it without its ledger entry | The `saved_reports` row and the ledger row are written in **one transaction**. The row ID derives from the operation key, and `saved_reports.operation_key` is also `UNIQUE` |
+| External (`notify.send_email`, mock provider) | **At-least-once attempts, deduplicated by the provider; never a silent duplicate.** Not exactly-once | 1. commit `pending` (intent) before calling<br>2. send with a provider **idempotency key** derived from the operation key<br>3. record `succeeded` or `failed` after<br>4. a retry that finds `pending` **reconciles**: it asks the provider (`lookup`) whether the message was accepted<br>5. if the provider supports neither lookups nor keys, the row becomes `unknown` and the step fails with non-retryable `OperationOutcomeUnknown` for an operator |
+| Checkpoints (`llm.summarize_batch`) | Results stored once per item; work may repeat | `ON CONFLICT DO NOTHING` on `(operation_key, item_index)` |
+
+**Acknowledgement loss** (the provider accepted the message but the worker saw a timeout or crashed) is the case where exactly-once delivery is impossible without provider support. The tests cover all three provider capability levels:
+- lookup available: reconciled, nothing resent
+- idempotency keys only: resent with the same key, deduplicated by the provider
+- neither: escalated as `unknown`, never resent
+
+**Real e-mail is never sent.** `NOTIFY_PROVIDER` accepts only `mock` or `disabled`, and there is no SMTP or HTTP implementation. The definition gate still refuses `write_external` activities unless they use a provider idempotency key **and** are mock-only. Every other external write stays disabled.
+
+## Compensation (Saga)
+
+A step may name a compensation, which must be registered for its activity:
+
+```json
+{"id": "save", "activity": "records.save_report",
+ "input": {"title": "$input.title", "body": "$steps.summary.summary"},
+ "compensation": {"activity": "records.delete_report"}}
+```
+
+Validation (`422 invalid_workflow_definition`) rejects these cases:
+- `unknown_compensation`
+- `compensation_not_registered`: a compensation not paired with this activity in the registry
+- `compensation_only_activity`: a compensation used as a normal step
+
+| Forward activity | Registered compensation | What it does |
+|---|---|---|
+| `records.save_report` | `records.delete_report` | Deletes the row (`undone`) or reports `nothing_to_undo` |
+| `notify.send_email` | `notify.send_correction` | E-mail can't be unsent: it sends a correcting "please disregard" message (`corrected`) if the provider accepted the original, otherwise `nothing_to_undo` |
+
+**How the workflow tracks compensation (deterministically, from history alone):**
+- A step that **completed** is pushed as `completed`.
+- A step that **failed** is pushed as `ambiguous`, because it may have taken effect before failing, unless its failure proves it had no effect. That proof is either a schedule-to-start timeout (it never ran) or one of the registry's no-effect errors (`InvalidStepInput`, config errors, `UnsupportedOperation`, `IdempotencyConflict`, `OperationCompensated`).
+- A step that was **cancelled** is pushed as `ambiguous`.
+- Each compensation receives `{forward_step_id, forward_activity, forward_activity_type, forward_outcome}` and finds what to undo through the forward operation's ledger key. The forward output isn't copied into history again.
+- Compensations run **in reverse order**, each once, with its own bounded retry policy (`compensation@v1`: 6 attempts). A failed compensation does not stop the others.
+
+**Ambiguous forward steps and zombies.** A compensation first marks the forward operation `compensated` in the ledger, creating a tombstone if the forward step never claimed its key. A late attempt of the forward step is then refused with `OperationCompensated`, so it can't re-create what was just undone.
+
+**Outcome reporting.** The workflow still fails with `StepFailedError` (or `InputMappingError`), with the **original message unchanged**. `GET /executions/{id}/result` returns:
+
+```json
+"error": {"type": "StepFailedError",
+  "message": "Step 'final' (llm.classify) failed: provider rejected the credentials",
+  "details": {"failed_step": "final", "completed_steps": [...],
+    "original_error": {"type": "LLMAuthError", "message": "..."},
+    "compensation": {"status": "COMPENSATED",
+      "steps": [{"step_id": "notify", "activity": "notify.send_correction",
+                 "forward_outcome": "completed", "status": "COMPENSATED",
+                 "result": {"action": "corrected", ...}},
+                {"step_id": "save", ...}]}}}
+```
+
+The `compensation.status` field reports one of these outcomes:
+- `COMPENSATED`: every compensation succeeded
+- `PARTIALLY_COMPENSATED`: some succeeded and some failed; failed entries carry `error.type` and `error.message`
+- `COMPENSATION_FAILED`: every compensation failed
+- `NOTHING_TO_COMPENSATE`: no compensable step had taken effect
+
+**Saga limitations:**
+- Compensation is a semantic undo, not a rollback. Between the forward step and its compensation, other systems can observe the effect: the report row existed, and the recipient read the e-mail.
+- A compensation that exhausts its retries is reported, not retried forever. The leftover effect (e.g. `PARTIALLY_COMPENSATED` with an e-mail that couldn't be corrected) needs an operator, guided by the ledger.
+- Only activities with a registered compensation can be compensated. Read-only steps (LLM, RAG, search, agent) need none.
+- A zombie forward attempt that passed its ledger check *before* the compensation ran can still complete an external call. The ledger stops new attempts, not one already in flight at the provider.
+- Compensation of a cancelled execution runs only for snapshots with compensations. Steps run sequentially, so there is no parallel compensation.
+
+## Dynamic workflow integration and compatibility
+
+- `build_snapshot` writes **snapshot version 3**. Each step gains `schedule_to_close_seconds`, `schedule_to_start_seconds`, `cancellation`, `retry_policy_id`, `timeout_policy_id`, `side_effects`, `no_effect_error_types` and `compensation`. All of them have defaults that mean "Module 1.3 behaviour".
+- The workflow passes the new `execute_activity` options **only when the snapshot carries them**, and enters the Saga path **only when a snapshot declares a compensation**. No 1.2 or 1.3 snapshot can do either, so their commands are identical and no `workflow.patched` marker is needed.
+- `tests/test_replay_compat.py` replays a recorded 1.2 history plus two histories recorded from the **1.3 code before these changes**: a completed AI workflow and a retry-exhausted failure. All replay without non-determinism errors.
+- Workflow code reads nothing but its input: no database, registry, settings or clock. Compensation bookkeeping is a pure function of history, and a compensated failure's history replays deterministically (tested).
+- **Deploy order:** run the migration first; it is additive. Then replace **all** workers, then the API. Don't run 1.3 and 2.1 workers on the same task queue while version 3 executions exist:
+  - The SDK **silently ignores unknown dataclass fields**. A 1.3 worker would run a version 3 snapshot *without* its compensations and new timeouts. If that history were later replayed on a 2.1 worker, the two could diverge (a non-determinism error).
+  - A 1.3 worker that polls a task for a new activity type (`records.*`, `notify.*`, `llm.summarize_batch`) fails it as not registered, which uses up one of the task's attempts.
+  - To run both versions side by side, give 2.1 its own task queue (`TEMPORAL_TASK_QUEUE`) or use Temporal worker versioning. Replaying old histories on new workers is safe and tested; the reverse direction is not.
+
+## Running Module 2.1
+
+```bash
+alembic upgrade head          # adds operation_ledger, activity_checkpoints, saved_reports
+python -m app.temporal.worker # logs "... notify=mock (mock only)"; needs DATABASE_URL for 2.1 activities
+```
+
+| Variable (worker) | Default | Notes |
+|---|---|---|
+| `NOTIFY_PROVIDER` | `mock` | `mock` or `disabled`. No real provider exists |
+| `NOTIFY_TIMEOUT_SECONDS` | 10 | at most 25 |
+| `BATCH_ITEM_DELAY_SECONDS` | 0 | 0–10; simulated per-document work for the crash experiment |
+
+Try the Saga example through the API:
+
+```bash
+jq '{name, definition}' examples/saga_report_workflow.json \
+  | curl -s -X POST localhost:8000/workflows -H 'content-type: application/json' -d @-
+WID=<id>
+# Success: summary stored, one (mock) e-mail
+jq '{input: .example_input}' examples/saga_report_workflow.json \
+  | curl -s -X POST localhost:8000/workflows/$WID/execute -H 'content-type: application/json' -d @-
+# Failure: the bad address fails "notify" (no effect), so only "save" is compensated
+jq '{input: .failing_input}' examples/saga_report_workflow.json \
+  | curl -s -X POST localhost:8000/workflows/$WID/execute -H 'content-type: application/json' -d @-
+curl -s localhost:8000/executions/$EID/result | jq '.error.details.compensation'
+```
+
+## Manual crash-recovery experiment
+
+This experiment kills a worker for real, partway through a long activity, and watches the retry resume from the last recorded progress.
+
+1. Start PostgreSQL (`docker compose up -d --wait`), run `alembic upgrade head`, and start the Temporal dev server.
+2. Start a worker with slow simulated items:
+   ```bash
+   BATCH_ITEM_DELAY_SECONDS=1 python -m app.temporal.worker
+   ```
+3. In another terminal, start and watch the batch (12 documents):
+   ```bash
+   python -m scripts.crash_recovery_demo
+   ```
+   It prints the attempt the server is running and the progress the server has *recorded*:
+   ```
+   attempt 1 (PENDING_ACTIVITY_STATE_STARTED): recorded progress 0/12
+   attempt 1 (PENDING_ACTIVITY_STATE_STARTED): recorded progress 4/12
+   ```
+4. Once the recorded progress is above 0, **kill the worker hard**: `kill -9 $(pgrep -f app.temporal.worker)`. Ctrl-C won't do, because it drains gracefully.
+5. Within about 6s (the batch's heartbeat timeout), the server times out attempt 1 and schedules attempt 2: `attempt 2 (PENDING_ACTIVITY_STATE_SCHEDULED): recorded progress 4/12`.
+6. Restart the worker (same command). It logs `llm.summarize_batch attempt 2: resuming at 4/12`, and the demo ends with:
+   ```
+   Completed: 12 summaries; the final attempt resumed at item 4 and processed 8.
+   ```
+7. Inspect it:
+   - `temporal workflow show --workflow-id <id>`: the second `ActivityTaskStarted` has `attempt: 2` and a `lastFailure` with a heartbeat timeout.
+   - `SELECT item_index FROM activity_checkpoints WHERE operation_key LIKE '<id>/%'` lists the stored items.
+
+If you kill the worker before any progress is recorded, attempt 2 resumes at 0. Items that had been checkpointed are then recomputed, but their stored results are kept. That is the documented lag between checkpoints and throttled heartbeats. This experiment was run as written during development, with the output shown above. `tests/test_crash_recovery.py` automates it with a real SIGKILL of a worker subprocess.
+
+## Tests (Module 2.1)
+
+```bash
+docker compose up -d --wait      # PostgreSQL (DB tests skip without it)
+pytest -q                        # everything: 399 tests, ~60s
+pytest -q tests/test_failure_policies.py tests/test_heartbeat.py        # unit, no services
+pytest -q tests/test_idempotency.py                                     # PostgreSQL
+pytest -q tests/test_failure_recovery_workflow.py tests/test_crash_recovery.py \
+          tests/test_api_failure_recovery.py tests/test_replay_compat.py # Temporal (+ PostgreSQL)
+```
+
+Paid APIs and external side effects are mocked in every test: conftest forces mock providers and resets the mock e-mail provider for each test.
+
+| File | Covers |
+|---|---|
+| `test_failure_policies.py` | Policy invariants and bounds, v1 values equal 1.3 values, the error catalog (every frozen error is non-retryable; transient, timeout and rate-limit types are never frozen; rate limit ≠ quota for every provider), RAG 402/429 mapping, DB/network errors → `TransientServiceError`, no LangGraph node retries, OpenAI `max_retries=0`, provider timeouts that must fit, compensation validation, snapshot v3 contents and JSONB round-trip, no-effect detection, 1.2/1.3 snapshots producing unchanged activity options, and a regression test for serialisable validation-error details |
+| `test_heartbeat.py` | Periodic beats re-send the latest details; background task cleaned up on success, error and **cancellation**; default interval; `recorded_progress` parsing |
+| `test_idempotency.py` | **Duplicate DB operations** (sequential and concurrent), atomic rollback of side effect + ledger, request conflict, compensation idempotency, zombie forward refused after compensation, DB outage → transient; **acknowledgement loss** with lookup, with keys only, and with neither (→ `unknown`); definite rejection, rate limit (`Retry-After`), disabled provider, header-injection address rejected before any effect; correction sent once; batch persists before reporting, resumes from heartbeat details, never trusts progress past missing checkpoints |
+| `test_failure_recovery_workflow.py` | **Transient failures then success**, **permanent failure not retried**, **retry exhaustion** (then ambiguous compensation), **start-to-close timeout**, **heartbeat timeout** with resume from details while the zombie attempt still runs, schedule-to-close budget, schedule-to-start with no worker, **successful compensation** in reverse order (DB + mock e-mail + query), **partial** and **failed compensation** with the original failure preserved, unknowable external outcome escalated, no compensation for provably effect-free failures, lost acknowledgement sends once, **cancellation** with heartbeat cleanup and compensation, deterministic replay of a compensated history |
+| `test_crash_recovery.py` | **Worker crash recovery**: SIGKILL a worker subprocess mid-batch; attempt 2 resumes from recorded progress, reprocesses only the rest, and history shows a heartbeat timeout |
+| `test_api_failure_recovery.py` | `GET /activities` policy and compensation metadata, compensation stored as posted, 422 for unregistered compensations, the Saga example end to end (success and compensated failure) through the API |
+| `test_replay_compat.py` | **Existing workflow compatibility**: 1.2 and two 1.3 recorded histories replay; 1.3 snapshots load without Saga settings |
+
+## Limitations (Module 2.1)
+
+- **No exactly-once external execution.** External effects are at-least-once attempts, made safe by provider idempotency keys and reconciliation. Without provider support, an ambiguous outcome goes to an operator (`unknown`), and there is no tooling yet to resolve ledger rows besides SQL.
+- The e-mail provider is an in-memory mock. Its "provider database" lives in the worker process, so e-mail crash experiments across processes aren't meaningful (the batch experiment is).
+- Checkpoints and ledger rows are never cleaned up. A retention job is not implemented.
+- Heartbeat-based resume exists only for `llm.summarize_batch`. The research agent still restarts its graph on retry (no LangGraph checkpointer).
+- Definitions cannot override retry or timeout policies per step. They come from the registry version.
+- Ledger keys ignore the run ID. A Temporal reset that re-runs a completed side-effect step returns the recorded result instead of performing it again.
+- Parallel execution, conditional branching, human approval and a frontend are out of scope for this module.

@@ -44,8 +44,34 @@ TOOL_NOT_ALLOWED = "ToolNotAllowed"
 TOOL_BUDGET_EXCEEDED = "ToolBudgetExceeded"
 TOOL_INPUT_INVALID = "ToolInputInvalid"
 
+# RAG service billing quota (HTTP 402): distinct from a temporary 429.
+RAG_QUOTA_EXCEEDED = "RAGQuotaExceeded"
+
+# Notification provider (Module 2.1; mock-only, no real e-mail is ever sent)
+NOTIFY_AUTH_ERROR = "NotifyAuthError"
+NOTIFY_QUOTA_EXCEEDED = "NotifyQuotaExceeded"
+NOTIFY_RATE_LIMITED = "NotifyRateLimited"
+NOTIFY_REQUEST_ERROR = "NotifyRequestError"
+NOTIFY_TIMEOUT = "NotifyTimeout"
+NOTIFY_UNAVAILABLE = "NotifyUnavailable"
+
 # Configuration (missing credentials, bad URL): a retry cannot fix these.
 INTEGRATION_CONFIG_ERROR = "IntegrationConfigError"
+
+# Generic classes (Module 2.1)
+# A network/DB hiccup with no more specific type: retry.
+TRANSIENT_SERVICE_ERROR = "TransientServiceError"
+# The operation is not supported in this configuration (e.g. a disabled
+# provider): a retry cannot fix it.
+UNSUPPORTED_OPERATION = "UnsupportedOperation"
+# A previous attempt may or may not have performed an external side effect and
+# the provider cannot tell us: stop and ask a human (see README, Idempotency).
+OPERATION_OUTCOME_UNKNOWN = "OperationOutcomeUnknown"
+# The same operation identity was reused with a different request.
+IDEMPOTENCY_CONFLICT = "IdempotencyConflict"
+# The operation was already compensated (a late retry of the forward step
+# must not redo it).
+OPERATION_COMPENSATED = "OperationCompensated"
 
 # Longest provider-suggested backoff we honour (Retry-After).
 MAX_RETRY_AFTER_SECONDS = 60.0

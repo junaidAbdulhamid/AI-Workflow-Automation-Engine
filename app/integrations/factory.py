@@ -9,6 +9,7 @@ from __future__ import annotations
 from app.integrations import errors as e
 from app.integrations.errors import IntegrationError
 from app.integrations.llm import LLMProvider, MockLLMProvider, OpenAIProvider
+from app.integrations.notify import MOCK_EMAIL, NotificationProvider
 from app.integrations.rag import HttpRAGClient, MockRAGClient, RAGClient
 from app.integrations.search import MockSearch, SearchProvider, TavilySearch
 from app.integrations.settings import (
@@ -41,6 +42,19 @@ def build_rag_client(settings: AISettings | None = None) -> RAGClient:
     if settings.rag_provider == "http":
         return HttpRAGClient(settings)
     return MockRAGClient()
+
+
+def build_notification_provider(
+    settings: AISettings | None = None,
+) -> NotificationProvider:
+    settings = settings or get_ai_settings()
+    if settings.notify_provider == "disabled":
+        raise IntegrationError(
+            e.UNSUPPORTED_OPERATION,
+            "Notifications are disabled (NOTIFY_PROVIDER=disabled)",
+            retryable=False,
+        )
+    return MOCK_EMAIL  # the only implementation: no real e-mail is sent
 
 
 def build_search_provider(settings: AISettings | None = None) -> SearchProvider:

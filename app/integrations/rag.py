@@ -105,6 +105,14 @@ def _parse_response(question: str, response: httpx.Response) -> RAGAnswer:
             f"RAG service rejected the credentials (HTTP {status})",
             retryable=False,
         )
+    if status == 402:
+        # Billing quota exhausted: no amount of waiting within this
+        # workflow's retry budget fixes it, unlike a temporary 429.
+        raise IntegrationError(
+            e.RAG_QUOTA_EXCEEDED,
+            "RAG service quota exhausted (HTTP 402)",
+            retryable=False,
+        )
     if status == 429:
         raise IntegrationError(
             e.RAG_RATE_LIMITED,

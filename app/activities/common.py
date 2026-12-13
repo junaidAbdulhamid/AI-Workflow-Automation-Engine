@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,8 +22,9 @@ from pydantic import BaseModel, ValidationError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from app.activities.heartbeat import heartbeating
 from app.activities.pipeline import INVALID_STEP_INPUT_ERROR
-from app.integrations.errors import IntegrationError
+from app.integrations.errors import TRANSIENT_SERVICE_ERROR, IntegrationError
 
 PAYLOAD_TOO_LARGE_ERROR = "PayloadTooLargeError"
 
@@ -54,7 +54,7 @@ def parse_step_input(model: type[M], payload: object) -> M:
         raise ApplicationError(
             f"Invalid input for {activity.info().activity_type}: "
             f"{err.error_count()} validation error(s)",
-            err.errors(include_url=False, include_input=False),
+            err.errors(include_url=False, include_input=False, include_context=False),
             type=INVALID_STEP_INPUT_ERROR,
             non_retryable=True,
         ) from None
@@ -88,19 +88,42 @@ def raise_application_error(err: IntegrationError) -> NoReturn:
 
 @asynccontextmanager
 async def keep_alive(interval_seconds: float = 2.0) -> AsyncIterator[None]:
-    """Heartbeat periodically while the body awaits a slow external call."""
+    """Heartbeat periodically while the body awaits a slow external call.
 
-    async def beat() -> None:
-        while True:
-            activity.heartbeat()
-            await asyncio.sleep(interval_seconds)
-
-    task = asyncio.create_task(beat())
-    try:
+    Kept for the Module 1.3 activities; see ``app/activities/heartbeat.py``
+    for the general utility (progress details, cleanup guarantees).
+    """
+    async with heartbeating(interval_seconds):
         yield
-    finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+
+
+# Exceptions that mean "the network or database hiccuped": worth a retry.
+_TRANSIENT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
+
+
+def raise_for_unexpected(err: Exception, operation: str) -> NoReturn:
+    """Classify an exception that is not already an ``ApplicationError``.
+
+    Network and database connectivity failures become a retryable
+    ``TransientServiceError``; SQLAlchemy reports them as ``OperationalError``
+    or ``InterfaceError`` (or a ``DBAPIError`` flagged as a lost connection).
+    Anything else is re-raised unchanged: Temporal retries it within the
+    activity's bounded policy, which is right for an unknown failure.
+    """
+    from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+
+    transient = isinstance(
+        err, (*_TRANSIENT_EXCEPTIONS, OperationalError, InterfaceError)
+    )
+    if isinstance(err, DBAPIError) and err.connection_invalidated:
+        transient = True
+    if transient:
+        raise ApplicationError(
+            f"{operation} failed transiently ({type(err).__name__})",
+            type=TRANSIENT_SERVICE_ERROR,
+        ) from None
+    raise err

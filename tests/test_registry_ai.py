@@ -29,6 +29,7 @@ from app.registry.definitions import (
     resolve_definition,
     validate_execution_input,
 )
+from app.registry.policies import MAX_ATTEMPTS, MAX_START_TO_CLOSE
 from app.workflows.dynamic_types import DefinitionSnapshot
 
 from .conftest import RESEARCH_PIPELINE
@@ -65,8 +66,18 @@ def test_every_registered_activity_is_a_worker_activity_with_its_type_name():
 def test_registry_metadata_is_complete_and_bounded():
     for (name, version), act in ACTIVITY_VERSIONS.items():
         assert act.name == name and act.version == version
-        assert 1 <= act.retry_max_attempts <= 3, name
-        assert act.start_to_close.total_seconds() <= 180, name
+        # Bounds are owned by app/registry/policies.py since Module 2.1.
+        assert 1 <= act.retry_max_attempts <= MAX_ATTEMPTS, name
+        assert act.start_to_close <= MAX_START_TO_CLOSE, name
+        # Provider-backed reads keep the tight 1.3 bounds, except the
+        # resumable batch whose retries continue from checkpoints.
+        if (
+            act.role == "step"
+            and act.category in ("llm", "rag", "tool", "agent")
+            and act.name != "llm.summarize_batch"
+        ):
+            assert act.retry_max_attempts <= 3, name
+            assert act.start_to_close.total_seconds() <= 180, name
         if act.category != "simulated":
             # 1.3 activities freeze their own non-retryable error list.
             assert act.non_retryable_errors is not None, name

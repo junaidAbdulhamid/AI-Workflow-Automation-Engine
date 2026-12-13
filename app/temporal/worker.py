@@ -14,6 +14,7 @@ from datetime import timedelta
 from temporalio.client import Client
 from temporalio.worker import Worker
 
+from app.activities import persistence
 from app.activities.pipeline import validate_step_delay_setting
 from app.activities.research import (
     generate_report,
@@ -64,11 +65,12 @@ async def main() -> int:
         return 1
     ai = get_ai_settings()
     logger.info(
-        "AI providers: llm=%s (model %s), rag=%s, search=%s",
+        "AI providers: llm=%s (model %s), rag=%s, search=%s, notify=%s (mock only)",
         ai.llm_provider,
         ai.llm_model,
         ai.rag_provider,
         ai.search_provider,
+        ai.notify_provider,
     )
     try:
         client = await get_client(settings)
@@ -91,9 +93,13 @@ async def main() -> int:
         settings.address,
         settings.namespace,
     )
-    async with build_worker(client, settings.task_queue):
-        await stop.wait()
-        logger.info("Shutdown requested; draining in-flight tasks...")
+    try:
+        async with build_worker(client, settings.task_queue):
+            await stop.wait()
+            logger.info("Shutdown requested; draining in-flight tasks...")
+    finally:
+        # The activities' PostgreSQL engine (created lazily on first use).
+        await persistence.dispose()
     logger.info("Worker stopped.")
     return 0
 

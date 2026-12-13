@@ -1,0 +1,271 @@
+{
+  "events": [
+    {
+      "eventId": "1",
+      "eventTime": "2026-12-11T23:31:31.135209Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+      "taskId": "1048665",
+      "workflowExecutionStartedEventAttributes": {
+        "workflowType": {
+          "name": "DynamicWorkflow"
+        },
+        "taskQueue": {
+          "name": "rec",
+          "kind": "TASK_QUEUE_KIND_NORMAL"
+        },
+        "input": {
+          "payloads": [
+            {
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              },
+              "data": "eyJkZWZpbml0aW9uIjp7ImlucHV0cyI6bnVsbCwic25hcHNob3RfdmVyc2lvbiI6Miwic3RlcHMiOlt7ImFjdGl2aXR5IjoicmVzZWFyY2hfY29tcGFueSIsImFjdGl2aXR5X3R5cGUiOiJkeW5hbWljLnJlc2VhcmNoX2NvbXBhbnkiLCJhY3Rpdml0eV92ZXJzaW9uIjoxLCJjYXRlZ29yeSI6InNpbXVsYXRlZCIsImhlYXJ0YmVhdF9zZWNvbmRzIjo1LjAsImlkIjoicmVzZWFyY2giLCJpbnB1dF9tYXBwaW5nIjpudWxsLCJub25fcmV0cnlhYmxlX2Vycm9yX3R5cGVzIjpudWxsLCJyZXRyeV9iYWNrb2ZmX2NvZWZmaWNpZW50IjoyLjAsInJldHJ5X2luaXRpYWxfaW50ZXJ2YWxfc2Vjb25kcyI6MC4wNSwicmV0cnlfbWF4X2F0dGVtcHRzIjozLCJyZXRyeV9tYXhpbXVtX2ludGVydmFsX3NlY29uZHMiOjAuMSwic3RhcnRfdG9fY2xvc2Vfc2Vjb25kcyI6MzAuMH0seyJhY3Rpdml0eSI6ImFuYWx5emVfcmVzZWFyY2giLCJhY3Rpdml0eV90eXBlIjoiZHluYW1pYy5hbmFseXplX3Jlc2VhcmNoIiwiYWN0aXZpdHlfdmVyc2lvbiI6MSwiY2F0ZWdvcnkiOiJzaW11bGF0ZWQiLCJoZWFydGJlYXRfc2Vjb25kcyI6NS4wLCJpZCI6ImFuYWx5emUiLCJpbnB1dF9tYXBwaW5nIjpudWxsLCJub25fcmV0cnlhYmxlX2Vycm9yX3R5cGVzIjpudWxsLCJyZXRyeV9iYWNrb2ZmX2NvZWZmaWNpZW50IjoyLjAsInJldHJ5X2luaXRpYWxfaW50ZXJ2YWxfc2Vjb25kcyI6MC4wNSwicmV0cnlfbWF4X2F0dGVtcHRzIjozLCJyZXRyeV9tYXhpbXVtX2ludGVydmFsX3NlY29uZHMiOjAuMSwic3RhcnRfdG9fY2xvc2Vfc2Vjb25kcyI6MTUuMH1dLCJ3b3JrZmxvd19pZCI6IndmMiIsIndvcmtmbG93X25hbWUiOiJwIiwid29ya2Zsb3dfdmVyc2lvbiI6MX0sImV4ZWN1dGlvbl9pZCI6ImV4ZWMtZmFpbCIsImlucHV0Ijp7ImNvbXBhbnlfbmFtZSI6InNpbXVsYXRlLWZhaWx1cmUifX0="
+            }
+          ]
+        },
+        "workflowTaskTimeout": "10s",
+        "originalExecutionRunId": "01a26772-90bf-732c-b1f4-05947fa5c047",
+        "identity": "71600@Junaids-Air-2",
+        "firstExecutionRunId": "01a26772-90bf-732c-b1f4-05947fa5c047",
+        "attempt": 1,
+        "firstWorkflowTaskBackoff": "0s",
+        "workflowId": "dynamic-v13-fail",
+        "priority": {}
+      }
+    },
+    {
+      "eventId": "2",
+      "eventTime": "2026-12-11T23:31:31.135238Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048666",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {
+          "name": "rec",
+          "kind": "TASK_QUEUE_KIND_NORMAL"
+        },
+        "startToCloseTimeout": "10s",
+        "attempt": 1
+      }
+    },
+    {
+      "eventId": "3",
+      "eventTime": "2026-12-11T23:31:31.137170Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048671",
+      "workflowTaskStartedEventAttributes": {
+        "scheduledEventId": "2",
+        "identity": "71600@Junaids-Air-2",
+        "requestId": "7f907aa2-e018-43ac-8c83-dacc5e38a584",
+        "historySizeBytes": "1196",
+        "workerVersion": {
+          "buildId": "b5e8b2410c5314758a456e7cee9a3ef7"
+        }
+      }
+    },
+    {
+      "eventId": "4",
+      "eventTime": "2026-12-11T23:31:31.142234Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048676",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "2",
+        "startedEventId": "3",
+        "identity": "71600@Junaids-Air-2",
+        "workerVersion": {
+          "buildId": "b5e8b2410c5314758a456e7cee9a3ef7"
+        },
+        "sdkMetadata": {
+          "coreUsedFlags": [
+            1,
+            4,
+            3,
+            2
+          ],
+          "sdkName": "temporal-python",
+          "sdkVersion": "1.37.0"
+        },
+        "meteringMetadata": {}
+      }
+    },
+    {
+      "eventId": "5",
+      "eventTime": "2026-12-11T23:31:31.142261Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED",
+      "taskId": "1048677",
+      "activityTaskScheduledEventAttributes": {
+        "activityId": "research",
+        "activityType": {
+          "name": "dynamic.research_company"
+        },
+        "taskQueue": {
+          "name": "rec",
+          "kind": "TASK_QUEUE_KIND_NORMAL"
+        },
+        "header": {},
+        "input": {
+          "payloads": [
+            {
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              },
+              "data": "eyJjb21wYW55X25hbWUiOiJzaW11bGF0ZS1mYWlsdXJlIn0="
+            }
+          ]
+        },
+        "scheduleToCloseTimeout": "0s",
+        "scheduleToStartTimeout": "0s",
+        "startToCloseTimeout": "30s",
+        "heartbeatTimeout": "5s",
+        "workflowTaskCompletedEventId": "4",
+        "retryPolicy": {
+          "initialInterval": "0.050s",
+          "backoffCoefficient": 2.0,
+          "maximumInterval": "0.100s",
+          "maximumAttempts": 3,
+          "nonRetryableErrorTypes": [
+            "InvalidStepInput",
+            "InvalidCompanyError",
+            "InvalidConfigError"
+          ]
+        },
+        "useWorkflowBuildId": true,
+        "priority": {}
+      }
+    },
+    {
+      "eventId": "6",
+      "eventTime": "2026-12-11T23:31:33.148134Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+      "taskId": "1048691",
+      "activityTaskStartedEventAttributes": {
+        "scheduledEventId": "5",
+        "identity": "71600@Junaids-Air-2",
+        "requestId": "84d28e61-2d32-49eb-909c-4b1eae0a82ad",
+        "attempt": 3,
+        "lastFailure": {
+          "message": "Simulated upstream research outage",
+          "stackTrace": "  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 407, in _handle_start_activity_task\n    result = await self._execute_activity(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 748, in _execute_activity\n    return await impl.execute_activity(input)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 957, in execute_activity\n    return await input.fn(*input.args)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/app/activities/pipeline.py\", line 84, in research_company_step\n    raise ApplicationError(\n",
+          "applicationFailureInfo": {
+            "type": "SimulatedUpstreamError"
+          }
+        },
+        "workerVersion": {
+          "buildId": "b5e8b2410c5314758a456e7cee9a3ef7"
+        }
+      }
+    },
+    {
+      "eventId": "7",
+      "eventTime": "2026-12-11T23:31:33.152655Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_FAILED",
+      "taskId": "1048692",
+      "activityTaskFailedEventAttributes": {
+        "failure": {
+          "message": "Simulated upstream research outage",
+          "stackTrace": "  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 407, in _handle_start_activity_task\n    result = await self._execute_activity(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 748, in _execute_activity\n    return await impl.execute_activity(input)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 957, in execute_activity\n    return await input.fn(*input.args)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/app/activities/pipeline.py\", line 84, in research_company_step\n    raise ApplicationError(\n",
+          "applicationFailureInfo": {
+            "type": "SimulatedUpstreamError"
+          }
+        },
+        "scheduledEventId": "5",
+        "startedEventId": "6",
+        "identity": "71600@Junaids-Air-2",
+        "retryState": "RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED"
+      }
+    },
+    {
+      "eventId": "8",
+      "eventTime": "2026-12-11T23:31:33.152714Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048693",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {
+          "name": "71600@Junaids-Air-2-57cfae8a26304d99827b3586521a4062",
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "normalName": "rec"
+        },
+        "startToCloseTimeout": "10s",
+        "attempt": 1
+      }
+    },
+    {
+      "eventId": "9",
+      "eventTime": "2026-12-11T23:31:33.154042Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048697",
+      "workflowTaskStartedEventAttributes": {
+        "scheduledEventId": "8",
+        "identity": "71600@Junaids-Air-2",
+        "requestId": "61ee3c40-9867-43b8-a0c1-a7999e7c4774",
+        "historySizeBytes": "4243",
+        "workerVersion": {
+          "buildId": "b5e8b2410c5314758a456e7cee9a3ef7"
+        }
+      }
+    },
+    {
+      "eventId": "10",
+      "eventTime": "2026-12-11T23:31:33.160436Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048701",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "8",
+        "startedEventId": "9",
+        "identity": "71600@Junaids-Air-2",
+        "workerVersion": {
+          "buildId": "b5e8b2410c5314758a456e7cee9a3ef7"
+        },
+        "sdkMetadata": {},
+        "meteringMetadata": {}
+      }
+    },
+    {
+      "eventId": "11",
+      "eventTime": "2026-12-11T23:31:33.160547Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_FAILED",
+      "taskId": "1048702",
+      "workflowExecutionFailedEventAttributes": {
+        "failure": {
+          "message": "Step 'research' (research_company) failed: Simulated upstream research outage",
+          "stackTrace": "  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_workflow_instance.py\", line 2921, in _run_top_level_workflow_function\n    await coro\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_workflow_instance.py\", line 1238, in run_workflow\n    result = await self._inbound.execute_workflow(input)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/testing/_workflow.py\", line 918, in execute_workflow\n    return await super().execute_workflow(input)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_interceptor.py\", line 439, in execute_workflow\n    return await self.next.execute_workflow(input)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_workflow_instance.py\", line 3332, in execute_workflow\n    return await input.run_fn(*args)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/app/workflows/dynamic_workflow.py\", line 130, in run\n    raise ApplicationError(\n",
+          "cause": {
+            "message": "Activity task failed",
+            "cause": {
+              "message": "Simulated upstream research outage",
+              "stackTrace": "  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 407, in _handle_start_activity_task\n    result = await self._execute_activity(\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 748, in _execute_activity\n    return await impl.execute_activity(input)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/.venv/lib/python3.12/site-packages/temporalio/worker/_activity.py\", line 957, in execute_activity\n    return await input.fn(*input.args)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  File \"/Users/junaid/Desktop/vs code projects/Workflow Automation Engine/AI-Workflow-Automation-Engine/app/activities/pipeline.py\", line 84, in research_company_step\n    raise ApplicationError(\n",
+              "applicationFailureInfo": {
+                "type": "SimulatedUpstreamError"
+              }
+            },
+            "activityFailureInfo": {
+              "scheduledEventId": "5",
+              "startedEventId": "6",
+              "identity": "71600@Junaids-Air-2",
+              "activityType": {
+                "name": "dynamic.research_company"
+              },
+              "activityId": "research",
+              "retryState": "RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED"
+            }
+          },
+          "applicationFailureInfo": {
+            "type": "StepFailedError",
+            "nonRetryable": true,
+            "details": {
+              "payloads": [
+                {
+                  "metadata": {
+                    "encoding": "anNvbi9wbGFpbg=="
+                  },
+                  "data": "eyJjb21wbGV0ZWRfc3RlcHMiOltdLCJmYWlsZWRfc3RlcCI6InJlc2VhcmNoIn0="
+                }
+              ]
+            }
+          }
+        },
+        "retryState": "RETRY_STATE_RETRY_POLICY_NOT_SET",
+        "workflowTaskCompletedEventId": "10"
+      }
+    }
+  ]
+}

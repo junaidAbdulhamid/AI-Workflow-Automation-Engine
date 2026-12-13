@@ -12,24 +12,59 @@ step's output, and its retry policy is built exactly as before, so in-flight
 (verified by tests/test_replay_compat.py against a recorded 1.2 history).
 Mapping resolution is a pure function of workflow state, so it is
 deterministic on replay.
+
+Module 2.1 adds:
+
+- **Frozen timeout options.** ``schedule_to_close``, ``schedule_to_start``
+  and the cancellation mode are passed only when the snapshot carries them.
+  1.2/1.3 snapshots do not, so their ``ScheduleActivityTask`` commands are
+  unchanged.
+- **Saga compensation.** Each completed step that declares a compensation is
+  pushed onto a list held in workflow state, together with its outcome. A
+  failed or cancelled step is pushed as ``ambiguous`` unless its failure
+  proves it had no effect. When a later step fails, or the workflow is
+  cancelled, the compensations run in reverse order. Each one runs once with
+  its own bounded retry policy. A failed compensation does not stop the
+  others. The original failure's type and message are preserved, and the
+  compensation outcome is added to the failure details. All of this is a
+  pure function of history, so it replays deterministically.
+- The Saga path is entered only when the snapshot declares at least one
+  compensation, which no pre-2.1 snapshot can. Old executions therefore take
+  exactly the old code path (tests/test_replay_compat.py replays 1.2 and 1.3
+  histories), and no ``workflow.patched`` marker is needed.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict
+import asyncio
+from dataclasses import asdict, dataclass
 from datetime import timedelta
 from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    TimeoutType,
+    is_cancelled_exception,
+)
+from temporalio.exceptions import TimeoutError as TemporalTimeoutError
 
 with workflow.unsafe.imports_passed_through():
     from app.workflows.dynamic_types import (
+        CANCEL_WAIT,
+        COMPENSATED,
+        COMPENSATION_FAILED,
         INVALID_DEFINITION_ERROR,
         MAX_WORKFLOW_STEPS,
         NON_RETRYABLE_ACTIVITY_ERRORS,
+        NOTHING_TO_COMPENSATE,
+        PARTIALLY_COMPENSATED,
+        STEP_COMPENSATED,
+        STEP_COMPENSATION_FAILED,
         STEP_FAILED_ERROR,
+        CompensationSnapshot,
         DynamicWorkflowInput,
         DynamicWorkflowResult,
         StepResult,
@@ -42,7 +77,7 @@ with workflow.unsafe.imports_passed_through():
     )
 
 
-def _retry_policy(step: StepSnapshot) -> RetryPolicy:
+def _retry_policy(step: StepSnapshot | CompensationSnapshot) -> RetryPolicy:
     non_retryable = (
         step.non_retryable_error_types
         if step.non_retryable_error_types is not None
@@ -57,6 +92,50 @@ def _retry_policy(step: StepSnapshot) -> RetryPolicy:
     )
 
 
+def _activity_options(spec: StepSnapshot | CompensationSnapshot) -> dict[str, Any]:
+    """Timeouts and retries frozen in the snapshot, as execute_activity kwargs.
+
+    Optional settings are passed only when present, so a pre-2.1 snapshot
+    yields exactly the arguments it always did.
+    """
+    options: dict[str, Any] = {
+        "start_to_close_timeout": timedelta(seconds=spec.start_to_close_seconds),
+        "heartbeat_timeout": (
+            timedelta(seconds=spec.heartbeat_seconds)
+            if spec.heartbeat_seconds
+            else None
+        ),
+        "retry_policy": _retry_policy(spec),
+    }
+    if spec.schedule_to_close_seconds:
+        options["schedule_to_close_timeout"] = timedelta(
+            seconds=spec.schedule_to_close_seconds
+        )
+    if isinstance(spec, StepSnapshot):
+        if spec.schedule_to_start_seconds:
+            options["schedule_to_start_timeout"] = timedelta(
+                seconds=spec.schedule_to_start_seconds
+            )
+        if spec.cancellation == CANCEL_WAIT:
+            options["cancellation_type"] = (
+                workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED
+            )
+    return options
+
+
+def _chain(err: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    current: BaseException | None = err
+    while current is not None and len(chain) < 20:
+        chain.append(current)
+        current = getattr(current, "cause", None) or current.__cause__
+    return chain
+
+
+def _root_cause(err: BaseException) -> BaseException:
+    return _chain(err)[-1]
+
+
 def _root_cause_message(err: BaseException) -> str:
     current: BaseException | None = err
     message = str(err)
@@ -66,8 +145,48 @@ def _root_cause_message(err: BaseException) -> str:
     return message
 
 
+def _error_type(err: BaseException) -> str:
+    """The type of what failed the activity: a timeout, or its own error."""
+    for link in _chain(err)[1:]:
+        if isinstance(link, TemporalTimeoutError):
+            return f"Timeout.{link.type.name}" if link.type is not None else "Timeout"
+        if isinstance(link, ApplicationError):
+            return link.type or "ApplicationError"
+    return type(_root_cause(err)).__name__
+
+
+def _had_no_effect(err: ActivityError, step: StepSnapshot) -> bool:
+    """True when the failure proves the step changed nothing.
+
+    Either it never started (schedule-to-start timeout), or the activity's
+    own error is one its registry entry lists as effect-free (bad input,
+    bad configuration, refused identity). Anything else, including every
+    other timeout, is treated as ambiguous.
+    """
+    for link in _chain(err)[1:]:
+        if isinstance(link, TemporalTimeoutError):
+            return link.type == TimeoutType.SCHEDULE_TO_START
+        if isinstance(link, ApplicationError):
+            return link.type in (step.no_effect_error_types or ())
+    return False
+
+
+@dataclass
+class _Undo:
+    step: StepSnapshot
+    outcome: str  # "completed" or "ambiguous"
+
+
 @workflow.defn
 class DynamicWorkflow:
+    def __init__(self) -> None:
+        self._compensation: dict[str, Any] | None = None
+
+    @workflow.query
+    def compensation(self) -> dict[str, Any] | None:
+        """The Saga outcome, once compensation has run (None before/without)."""
+        return self._compensation
+
     @workflow.run
     async def run(self, input: DynamicWorkflowInput) -> DynamicWorkflowResult:
         steps = input.definition.steps
@@ -87,6 +206,10 @@ class DynamicWorkflow:
             len(steps),
         )
 
+        # Saga bookkeeping only for snapshots that declare compensations.
+        saga = any(step.compensation is not None for step in steps)
+        undo: list[_Undo] = []
+
         payload: dict[str, Any] = input.input
         results: list[StepResult] = []
         outputs: dict[str, dict[str, Any]] = {}
@@ -98,7 +221,7 @@ class DynamicWorkflow:
                         step.input_mapping, initial=input.input, outputs=outputs
                     )
                 except MappingResolutionError as err:
-                    raise ApplicationError(
+                    failure = ApplicationError(
                         f"Step '{step.id}' ({step.activity}) input mapping "
                         f"failed: {err}",
                         {
@@ -107,27 +230,33 @@ class DynamicWorkflow:
                         },
                         type=INPUT_MAPPING_ERROR,
                         non_retryable=True,
-                    ) from None
+                    )
+                    if saga:
+                        raise await self._compensated_failure(
+                            failure, INPUT_MAPPING_ERROR, str(err), undo
+                        ) from None
+                    raise failure from None
             try:
                 payload = await workflow.execute_activity(
                     step.activity_type,
                     step_input,
                     result_type=dict,
                     activity_id=step.id,
-                    start_to_close_timeout=timedelta(
-                        seconds=step.start_to_close_seconds
-                    ),
-                    heartbeat_timeout=(
-                        timedelta(seconds=step.heartbeat_seconds)
-                        if step.heartbeat_seconds
-                        else None
-                    ),
-                    retry_policy=_retry_policy(step),
+                    **_activity_options(step),
                 )
             except ActivityError as err:
+                if is_cancelled_exception(err) and (
+                    saga or step.cancellation == CANCEL_WAIT
+                ):
+                    # Workflow cancellation, acknowledged by the activity
+                    # (WAIT_CANCELLATION_COMPLETED). Re-raising a cancellation
+                    # error makes the workflow CANCELED. Pre-2.1 snapshots
+                    # (neither condition holds) keep their old handling below.
+                    await self._on_cancel(input.execution_id, step, saga, undo)
+                    raise
                 # Fail the workflow with a message naming the step, and keep
                 # the completed steps' results for diagnosis.
-                raise ApplicationError(
+                failure = ApplicationError(
                     f"Step '{step.id}' ({step.activity}) failed: "
                     f"{_root_cause_message(err)}",
                     {
@@ -136,12 +265,117 @@ class DynamicWorkflow:
                     },
                     type=STEP_FAILED_ERROR,
                     non_retryable=True,
-                ) from err
+                )
+                if saga:
+                    if step.compensation is not None and not _had_no_effect(err, step):
+                        # It may have taken effect before failing.
+                        undo.append(_Undo(step, "ambiguous"))
+                    raise await self._compensated_failure(
+                        failure, _error_type(err), _root_cause_message(err), undo
+                    ) from err
+                raise failure from err
+            except asyncio.CancelledError:
+                # Workflow cancellation delivered directly (TRY_CANCEL). Without
+                # compensations this is the pre-2.1 behaviour: CANCELED.
+                await self._on_cancel(input.execution_id, step, saga, undo)
+                raise
             outputs[step.id] = payload
             results.append(
                 StepResult(step_id=step.id, activity=step.activity, output=payload)
             )
+            if step.compensation is not None:
+                undo.append(_Undo(step, "completed"))
 
         return DynamicWorkflowResult(
             execution_id=input.execution_id, steps=results, output=payload
         )
+
+    async def _on_cancel(
+        self, execution_id: str, step: StepSnapshot, saga: bool, undo: list[_Undo]
+    ) -> None:
+        if not saga:
+            return
+        if step.compensation is not None:
+            undo.append(_Undo(step, "ambiguous"))
+        workflow.logger.info(
+            "DynamicWorkflow %s cancelled at step %s; compensating",
+            execution_id,
+            step.id,
+        )
+        # Activities scheduled after the cancel request still run: the
+        # request was delivered once, to the step that was awaiting.
+        self._compensation = await self._compensate(undo)
+
+    async def _compensated_failure(
+        self,
+        failure: ApplicationError,
+        original_type: str,
+        original_message: str,
+        undo: list[_Undo],
+    ) -> ApplicationError:
+        """Run compensations, then return ``failure`` enriched with the outcome.
+
+        The original error's type and message are unchanged; the details gain
+        ``original_error`` and ``compensation``.
+        """
+        self._compensation = await self._compensate(undo)
+        details = dict(failure.details[0]) if failure.details else {}
+        details["original_error"] = {"type": original_type, "message": original_message}
+        details["compensation"] = self._compensation
+        return ApplicationError(
+            failure.message,
+            details,
+            type=failure.type,
+            non_retryable=True,
+        )
+
+    async def _compensate(self, undo: list[_Undo]) -> dict[str, Any]:
+        """Run registered compensations in reverse completion order."""
+        entries: list[dict[str, Any]] = []
+        for item in reversed(undo):
+            step = item.step
+            comp = step.compensation
+            assert comp is not None
+            request = {
+                "forward_step_id": step.id,
+                "forward_activity": step.activity,
+                "forward_activity_type": step.activity_type,
+                "forward_outcome": item.outcome,
+            }
+            entry: dict[str, Any] = {
+                "step_id": step.id,
+                "activity": comp.activity,
+                "forward_outcome": item.outcome,
+            }
+            try:
+                result = await workflow.execute_activity(
+                    comp.activity_type,
+                    request,
+                    result_type=dict,
+                    activity_id=f"compensate-{step.id}",
+                    **_activity_options(comp),
+                )
+                entry.update(status=STEP_COMPENSATED, result=result)
+            except ActivityError as err:
+                entry.update(
+                    status=STEP_COMPENSATION_FAILED,
+                    error={
+                        "type": _error_type(err),
+                        "message": _root_cause_message(err),
+                    },
+                )
+                workflow.logger.error(
+                    "Compensation of step %s failed: %s", step.id, entry["error"]
+                )
+            entries.append(entry)
+
+        succeeded = sum(1 for e in entries if e["status"] == STEP_COMPENSATED)
+        if not entries:
+            status = NOTHING_TO_COMPENSATE
+        elif succeeded == len(entries):
+            status = COMPENSATED
+        elif succeeded == 0:
+            status = COMPENSATION_FAILED
+        else:
+            status = PARTIALLY_COMPENSATED
+        return {"status": status, "steps": entries}

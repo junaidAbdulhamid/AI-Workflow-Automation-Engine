@@ -251,6 +251,8 @@ async def test_research_agent_activity_heartbeats_node_names():
         heartbeats=heartbeats,
     )
     nodes = [h[0] for h in heartbeats if h]
+    # Periodic heartbeats re-send the current node: collapse repeats.
+    nodes = [n for i, n in enumerate(nodes) if i == 0 or nodes[i - 1] != n]
     assert nodes[:4] == ["plan", "retrieve", "analyze", "evaluate"]
     assert out["stop_reason"] == "sufficient"
     assert {s["origin"] for s in out["sources"]} >= {"web", "rag", "profile"}

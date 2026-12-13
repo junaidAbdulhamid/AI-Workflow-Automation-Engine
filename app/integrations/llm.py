@@ -169,6 +169,9 @@ class OpenAIProvider:
         )
 
 
+QUOTA_ERROR_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached"})
+
+
 def _map_openai_error(err: Exception, task: str) -> IntegrationError:
     """Classify an OpenAI SDK error without copying its message."""
     import openai
@@ -197,8 +200,10 @@ def _map_openai_error(err: Exception, task: str) -> IntegrationError:
             retryable=False,
         )
     if isinstance(err, openai.RateLimitError):
+        # A 429 is either a temporary rate limit (retry after a delay) or an
+        # exhausted billing quota (retrying only burns the retry budget).
         code = getattr(err, "code", None)
-        if code == "insufficient_quota":
+        if code in QUOTA_ERROR_CODES:
             return IntegrationError(
                 e.LLM_QUOTA_EXCEEDED, f"LLM quota exhausted {ref}", retryable=False
             )

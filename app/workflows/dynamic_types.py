@@ -8,9 +8,11 @@ alter an in-flight or replaying execution.
 Plain dataclasses only: this module is imported by workflow code.
 
 Compatibility: fields added after Module 1.2 all have defaults, and their
-defaults reproduce 1.2 behaviour exactly (no mapping -> previous output is
-the next input; no frozen error list -> the 1.2 constant). Snapshots stored
-by 1.2 therefore load unchanged and replay to the same commands.
+defaults reproduce the earlier behaviour exactly (no mapping -> previous
+output is the next input; no frozen error list -> the 1.2 constant; no
+schedule-to-close / schedule-to-start / cancellation setting -> the SDK
+defaults; no compensation -> no Saga). Snapshots stored by 1.2 and 1.3
+therefore load unchanged and replay to the same commands.
 """
 
 from __future__ import annotations
@@ -24,12 +26,43 @@ MAX_WORKFLOW_STEPS = 10
 STEP_FAILED_ERROR = "StepFailedError"
 INVALID_DEFINITION_ERROR = "InvalidDefinitionError"
 
+# Compensation outcomes (Module 2.1), reported in the failure details.
+COMPENSATED = "COMPENSATED"  # every registered compensation succeeded
+PARTIALLY_COMPENSATED = "PARTIALLY_COMPENSATED"  # some succeeded, some failed
+COMPENSATION_FAILED = "COMPENSATION_FAILED"  # all attempted compensations failed
+NOTHING_TO_COMPENSATE = "NOTHING_TO_COMPENSATE"  # no compensable step had run
+# Per-step compensation status.
+STEP_COMPENSATED = "COMPENSATED"
+STEP_COMPENSATION_FAILED = "FAILED"
+
+# Cancellation modes frozen per step.
+CANCEL_WAIT = "wait"  # wait until the activity acknowledges (it heartbeats)
+
 # Activity errors that a retry cannot fix.
 NON_RETRYABLE_ACTIVITY_ERRORS = (
     "InvalidStepInput",
     "InvalidCompanyError",
     "InvalidConfigError",
 )
+
+
+@dataclass
+class CompensationSnapshot:
+    """A registered compensating activity, fully resolved (Module 2.1)."""
+
+    activity: str
+    activity_version: int
+    activity_type: str
+    start_to_close_seconds: float
+    retry_initial_interval_seconds: float
+    retry_maximum_interval_seconds: float
+    retry_max_attempts: int
+    retry_backoff_coefficient: float = 2.0
+    heartbeat_seconds: float | None = None
+    schedule_to_close_seconds: float | None = None
+    non_retryable_error_types: list[str] | None = None
+    retry_policy_id: str | None = None
+    timeout_policy_id: str | None = None
 
 
 @dataclass
@@ -50,6 +83,29 @@ class StepSnapshot:
     # Error types the retry policy must never retry; None -> legacy constant.
     non_retryable_error_types: list[str] | None = None
     retry_backoff_coefficient: float = 2.0
+    # ---- Module 2.1 additions (defaults == Module 1.3 behaviour) ----
+    schedule_to_close_seconds: float | None = None
+    schedule_to_start_seconds: float | None = None
+    cancellation: str | None = None  # CANCEL_WAIT or None (SDK default)
+    retry_policy_id: str | None = None  # e.g. "provider@v1", for audit
+    timeout_policy_id: str | None = None
+    side_effects: str | None = None
+    # Failure types proving the step had no effect (no compensation needed).
+    no_effect_error_types: list[str] | None = None
+    compensation: CompensationSnapshot | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StepSnapshot:
+        values = dict(data)
+        compensation = values.pop("compensation", None)
+        return cls(
+            **values,
+            compensation=(
+                CompensationSnapshot(**compensation)
+                if compensation is not None
+                else None
+            ),
+        )
 
 
 @dataclass
@@ -68,7 +124,7 @@ class DefinitionSnapshot:
             workflow_id=data["workflow_id"],
             workflow_name=data["workflow_name"],
             workflow_version=data["workflow_version"],
-            steps=[StepSnapshot(**step) for step in data["steps"]],
+            steps=[StepSnapshot.from_dict(step) for step in data["steps"]],
             inputs=data.get("inputs"),
             snapshot_version=data.get("snapshot_version", 1),
         )

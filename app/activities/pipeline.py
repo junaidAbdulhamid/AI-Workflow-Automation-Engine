@@ -59,7 +59,7 @@ def _parse(model: type[M], payload: object) -> M:
         raise ApplicationError(
             f"Invalid input for {activity.info().activity_type}: "
             f"{err.error_count()} validation error(s)",
-            err.errors(include_url=False, include_input=False),
+            err.errors(include_url=False, include_input=False, include_context=False),
             type=INVALID_STEP_INPUT_ERROR,
             non_retryable=True,
         ) from None

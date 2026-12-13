@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from fastapi import APIRouter
 
 from app.api.schemas import ActivityList, ActivityOut
 from app.registry.activities import ACTIVITY_REGISTRY, ACTIVITY_VERSIONS
 
 router = APIRouter(prefix="/activities", tags=["activities"])
+
+
+def _seconds(value: timedelta | None) -> float | None:
+    return value.total_seconds() if value is not None else None
 
 
 @router.get("", response_model=ActivityList)
@@ -35,9 +41,21 @@ async def list_activities() -> ActivityList:
                     "backoff_coefficient": act.retry_backoff_coefficient,
                     "max_attempts": act.retry_max_attempts,
                     "non_retryable_error_types": list(act.non_retryable_errors or []),
+                    "policy": act.retry.policy_id,
                 },
                 input_schema=act.input_model.model_json_schema(),
                 output_schema=act.output_model.model_json_schema(),
+                timeouts={
+                    "policy": act.timeouts.policy_id,
+                    "start_to_close_seconds": act.start_to_close.total_seconds(),
+                    "schedule_to_close_seconds": _seconds(act.schedule_to_close),
+                    "schedule_to_start_seconds": _seconds(act.schedule_to_start),
+                    "heartbeat_seconds": _seconds(act.heartbeat),
+                },
+                role=act.role,
+                compensations=[{"name": n, "version": v} for n, v in act.compensations],
+                idempotency=act.idempotency,
+                mock_only=act.mock_only,
             )
         )
     return ActivityList(items=items)

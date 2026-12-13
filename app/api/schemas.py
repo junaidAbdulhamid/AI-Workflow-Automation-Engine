@@ -130,6 +130,12 @@ class ActivityOut(BaseModel):
     retry: dict[str, Any]
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+    # ---- Module 2.1 (additive) ----
+    timeouts: dict[str, Any] | None = None
+    role: str = "step"
+    compensations: list[dict[str, Any]] = []
+    idempotency: str | None = None
+    mock_only: bool = False
 
 
 class ActivityList(BaseModel):

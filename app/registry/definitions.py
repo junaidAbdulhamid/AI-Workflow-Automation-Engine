@@ -4,7 +4,10 @@ Everything that can be checked before execution is checked here:
 
 - shape and length (Pydantic), step ID syntax and uniqueness
 - unknown activities and unknown activity versions
-- activities whose side effects are disabled (``write_external``)
+- activities whose side effects are disabled (``write_external`` without a
+  provider idempotency key and a mock-only provider)
+- compensations (Module 2.1): the named compensation must be registered for
+  that activity, and compensation-only activities cannot be normal steps
 - step-to-step schema compatibility for unmapped (Module 1.2 style) steps
 - input mappings (``$input.x`` / ``$steps.<id>.y``): syntax, unknown or
   not-yet-executed steps, unknown fields, type compatibility, missing
@@ -15,7 +18,10 @@ Everything that can be checked before execution is checked here:
 Versions: a step may pin ``version``; an unpinned step resolves to the
 latest registered version when the execution snapshot is built. Either way
 the snapshot freezes the versioned Temporal activity type, so an execution
-that has started is never affected by a later registry change.
+that has started is never affected by a later registry change. Since Module
+2.1 it also freezes the retry/timeout policy IDs and values,
+schedule-to-close/start timeouts, the cancellation mode and the resolved
+compensation of each step.
 """
 
 from __future__ import annotations
@@ -42,14 +48,16 @@ from pydantic import (
 from app.registry.activities import (
     ACTIVITY_REGISTRY,
     ACTIVITY_VERSIONS,
-    DISABLED_SIDE_EFFECTS,
     RegisteredActivity,
     get_activity,
+    side_effects_allowed,
 )
 from app.registry.mapping_check import Shape, check_mapping
 from app.tools.registry import no_control_chars
 from app.workflows.dynamic_types import (
+    CANCEL_WAIT,
     MAX_WORKFLOW_STEPS,
+    CompensationSnapshot,
     DefinitionSnapshot,
     StepSnapshot,
 )
@@ -57,7 +65,9 @@ from app.workflows.dynamic_types import (
 STEP_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,62}$"
 INPUT_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,63}$"
 
-SNAPSHOT_VERSION = 2  # 1 = Module 1.2 (no mapping/versions), 2 = Module 1.3
+# 1 = Module 1.2 (no mapping/versions), 2 = Module 1.3,
+# 3 = Module 2.1 (policy IDs, schedule timeouts, cancellation, compensation)
+SNAPSHOT_VERSION = 3
 
 MAX_DECLARED_INPUTS = 20
 MAX_MAPPING_FIELDS = 30
@@ -105,6 +115,22 @@ class InputFieldSpec(BaseModel):
         return data
 
 
+class CompensationRef(BaseModel):
+    """The registered compensating activity to run if the workflow fails."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    activity: str = Field(min_length=1, max_length=100)
+    version: int | None = Field(default=None, ge=1, le=1000)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optionals(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if data.get("version") is None:
+            data.pop("version", None)
+        return data
+
+
 class StepDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -129,6 +155,14 @@ class StepDefinition(BaseModel):
             "Omitted = the previous step's output (Module 1.2 chaining)."
         ),
     )
+    compensation: CompensationRef | None = Field(
+        default=None,
+        description=(
+            "Compensating activity to run (in reverse step order) if a later "
+            "step fails or the workflow is cancelled. Must be registered as a "
+            "compensation of this step's activity."
+        ),
+    )
 
     @field_validator("input")
     @classmethod
@@ -148,7 +182,7 @@ class StepDefinition(BaseModel):
     def _omit_unset_optionals(self, handler: SerializerFunctionWrapHandler) -> Any:
         # Module 1.2 definitions serialise exactly as they were posted.
         data = handler(self)
-        for key in ("version", "input"):
+        for key in ("version", "input", "compensation"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -269,6 +303,70 @@ def _lookup(step: StepDefinition) -> RegisteredActivity | None:
     return get_activity(step.activity, step.version)
 
 
+def resolve_compensation(
+    step: StepDefinition, forward: RegisteredActivity
+) -> RegisteredActivity | None:
+    """The compensation a step names, if it is registered for ``forward``."""
+    if step.compensation is None:
+        return None
+    ref = step.compensation
+    comp = get_activity(ref.activity, ref.version)
+    if comp is None or comp.role != "compensation":
+        return None
+    if (comp.name, comp.version) not in forward.compensations:
+        return None
+    return comp
+
+
+def _compensation_issues(
+    i: int, step: StepDefinition, forward: RegisteredActivity
+) -> list[DefinitionIssue]:
+    assert step.compensation is not None
+    ref = step.compensation
+    loc = f"steps[{i}].compensation"
+    allowed = ", ".join(f"{n} v{v}" for n, v in forward.compensations) or "none"
+    if get_activity(ref.activity, ref.version) is None:
+        return [
+            DefinitionIssue(
+                f"{loc}.activity",
+                "unknown_compensation",
+                f"Unknown compensation {ref.activity!r}"
+                + (f" v{ref.version}" if ref.version else "")
+                + f". Registered for {forward.name!r}: {allowed}",
+            )
+        ]
+    if resolve_compensation(step, forward) is None:
+        return [
+            DefinitionIssue(
+                f"{loc}.activity",
+                "compensation_not_registered",
+                f"{ref.activity!r} is not a registered compensation of "
+                f"{forward.name!r}. Registered: {allowed}",
+            )
+        ]
+    return []
+
+
+def _compensation_snapshot(comp: RegisteredActivity) -> CompensationSnapshot:
+    return CompensationSnapshot(
+        activity=comp.name,
+        activity_version=comp.version,
+        activity_type=comp.activity_type,
+        start_to_close_seconds=comp.start_to_close.total_seconds(),
+        retry_initial_interval_seconds=comp.retry_initial_interval.total_seconds(),
+        retry_maximum_interval_seconds=comp.retry_maximum_interval.total_seconds(),
+        retry_max_attempts=comp.retry_max_attempts,
+        retry_backoff_coefficient=comp.retry_backoff_coefficient,
+        heartbeat_seconds=comp.heartbeat.total_seconds() if comp.heartbeat else None,
+        schedule_to_close_seconds=(
+            comp.schedule_to_close.total_seconds() if comp.schedule_to_close else None
+        ),
+        non_retryable_error_types=list(comp.non_retryable_errors or []),
+        retry_policy_id=comp.retry.policy_id,
+        timeout_policy_id=comp.timeouts.policy_id,
+    )
+
+
 def resolve_definition(definition: WorkflowDefinition) -> list[RegisteredActivity]:
     """Validate a definition against the registry; return each step's activity."""
     issues: list[DefinitionIssue] = []
@@ -309,7 +407,7 @@ def resolve_definition(definition: WorkflowDefinition) -> list[RegisteredActivit
                         f"Allowed: {', '.join(sorted(ACTIVITY_REGISTRY))}",
                     )
                 )
-        elif registered.side_effects in DISABLED_SIDE_EFFECTS:
+        elif not side_effects_allowed(registered):
             issues.append(
                 DefinitionIssue(
                     f"steps[{i}].activity",
@@ -318,6 +416,17 @@ def resolve_definition(definition: WorkflowDefinition) -> list[RegisteredActivit
                     "are disabled until idempotency and authorization exist",
                 )
             )
+        elif registered.role == "compensation":
+            issues.append(
+                DefinitionIssue(
+                    f"steps[{i}].activity",
+                    "compensation_only_activity",
+                    f"Activity {step.activity!r} is a compensation; attach it to a "
+                    "step with 'compensation' instead of running it as a step",
+                )
+            )
+        if registered is not None and step.compensation is not None:
+            issues.extend(_compensation_issues(i, step, registered))
         resolved.append(registered)
 
     first = resolved[0]
@@ -419,6 +528,28 @@ def build_snapshot(
                     else None
                 ),
                 retry_backoff_coefficient=act.retry_backoff_coefficient,
+                schedule_to_close_seconds=(
+                    act.schedule_to_close.total_seconds()
+                    if act.schedule_to_close
+                    else None
+                ),
+                schedule_to_start_seconds=(
+                    act.schedule_to_start.total_seconds()
+                    if act.schedule_to_start
+                    else None
+                ),
+                # Heartbeating activities learn of cancellation, so the
+                # workflow can wait for them to stop before compensating.
+                cancellation=CANCEL_WAIT if act.heartbeat else None,
+                retry_policy_id=act.retry.policy_id,
+                timeout_policy_id=act.timeouts.policy_id,
+                side_effects=act.side_effects,
+                no_effect_error_types=list(act.no_effect_errors),
+                compensation=(
+                    _compensation_snapshot(comp)
+                    if (comp := resolve_compensation(step, act)) is not None
+                    else None
+                ),
             )
             for step, act in zip(definition.steps, activities, strict=True)
         ],

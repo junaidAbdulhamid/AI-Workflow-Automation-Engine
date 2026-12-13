@@ -99,3 +99,76 @@ class ExecutionRecord(TimestampMixin, Base):
         String(16), nullable=False, default=START_PENDING
     )
     start_error: Mapped[str | None] = mapped_column(Text)
+
+
+# ------------------------------------------------------- Module 2.1 tables
+# Written by activities (the worker), never by the API.
+
+OP_PENDING = "pending"  # intent recorded; outcome not yet known
+OP_SUCCEEDED = "succeeded"
+OP_FAILED = "failed"  # definitely not performed
+OP_UNKNOWN = "unknown"  # may or may not have happened: manual intervention
+OP_COMPENSATED = "compensated"  # undone (or pre-empted) by a compensation
+OPERATION_STATUSES = (OP_PENDING, OP_SUCCEEDED, OP_FAILED, OP_UNKNOWN, OP_COMPENSATED)
+
+
+class OperationRecord(TimestampMixin, Base):
+    """Deduplication ledger: one row per operation identity.
+
+    ``operation_key`` is stable across Temporal retries of the same activity
+    (``<workflow id>/<activity id>``), so the primary key is what makes a
+    retried side effect happen at most once in this database.
+    """
+
+    __tablename__ = "operation_ledger"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in OPERATION_STATUSES) + ")",
+            name="ck_operation_ledger_status",
+        ),
+        CheckConstraint("last_attempt >= 1", name="ck_operation_ledger_attempt"),
+    )
+
+    operation_key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    operation_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    external_ref: Mapped[str | None] = mapped_column(String(255))
+    last_attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class ActivityCheckpoint(Base):
+    """A persisted partial result of a long-running activity (one item)."""
+
+    __tablename__ = "activity_checkpoints"
+    __table_args__ = (
+        CheckConstraint("item_index >= 0", name="ck_activity_checkpoints_index"),
+    )
+
+    operation_key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    item_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    result: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class SavedReport(Base):
+    """A domain write performed by ``records.save_report`` (Saga example).
+
+    The unique ``operation_key`` is a second guard (besides the ledger) that a
+    retried save can never create a duplicate row.
+    """
+
+    __tablename__ = "saved_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    operation_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    workflow_ref: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
