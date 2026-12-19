@@ -9,7 +9,12 @@ from fastapi import APIRouter, Query, Response, status
 
 from app.api.deps import ExecutionServiceDep, SettingsDep
 from app.api.presenters import execution_out, execution_result_out
-from app.api.schemas import ExecutionList, ExecutionOut, ExecutionResultOut
+from app.api.schemas import (
+    ExecutionList,
+    ExecutionNodesOut,
+    ExecutionOut,
+    ExecutionResultOut,
+)
 
 router = APIRouter(prefix="/executions", tags=["executions"])
 
@@ -59,3 +64,25 @@ async def get_execution_result(
         response.status_code = status.HTTP_202_ACCEPTED
         response.headers["Retry-After"] = str(RESULT_POLL_SECONDS)
     return execution_result_out(outcome)
+
+
+@router.get(
+    "/{execution_id}/nodes",
+    response_model=ExecutionNodesOut,
+    responses={409: {"description": "Not a graph execution"}},
+)
+async def get_execution_nodes(
+    execution_id: uuid.UUID, service: ExecutionServiceDep
+) -> ExecutionNodesOut:
+    """Node states of a graph execution (status, branch decisions, child IDs,
+    errors), read from Temporal: the live ``graph`` query while running, the
+    result or failure details once closed."""
+    state = await service.get_nodes(execution_id)
+    return ExecutionNodesOut(
+        execution_id=execution_id,
+        status=state["view"].status,
+        source=state["source"],
+        nodes=state["nodes"],
+        dependencies=state["dependencies"],
+        compensation=state["compensation"],
+    )

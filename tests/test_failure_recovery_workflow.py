@@ -502,6 +502,172 @@ async def test_cancellation_stops_heartbeats_and_compensates(local_env, activity
     assert await count(activity_db, SavedReport) == 0
 
 
+async def test_step_named_like_a_compensation_does_not_block_it(local_env, activity_db):
+    """Regression: "compensate-save" used to share an operation key with the
+    compensation of "save", which was then refused and left a row behind."""
+    definition = {
+        "steps": [
+            {
+                "id": "save",
+                "activity": "records.save_report",
+                "input": {"title": "A", "body": "a"},
+                "compensation": {"activity": "records.delete_report"},
+            },
+            {
+                "id": "compensate-save",
+                "activity": "records.save_report",
+                "input": {"title": "B", "body": "b"},
+                "compensation": {"activity": "records.delete_report"},
+            },
+            {
+                "id": "final",
+                "activity": "llm.classify",
+                "input": {"text": "x", "labels": ["a", "b"]},
+            },
+        ]
+    }
+    outcome, handle = await run(
+        local_env,
+        snapshot_of(definition),
+        {},
+        replacing(stub_classify_failure()),
+    )
+    assert failure_details(outcome)["compensation"]["status"] == COMPENSATED
+    assert [s["status"] for s in handle.saga["steps"]] == ["COMPENSATED"] * 2
+    assert await count(activity_db, SavedReport) == 0
+
+
+SLOW_EMAIL_SAGA = {
+    "steps": [
+        {
+            "id": "save",
+            "activity": "records.save_report",
+            "input": {"title": "C", "body": "c"},
+            "compensation": {"activity": "records.delete_report"},
+        },
+        {
+            "id": "notify",
+            "activity": "notify.send_email",
+            "input": {"to": "a@example.com", "subject": "s", "body": "b"},
+            "compensation": {"activity": "notify.send_correction"},
+        },
+    ]
+}
+
+
+def test_every_saga_step_waits_for_cancellation():
+    snapshot = snapshot_of(SLOW_EMAIL_SAGA)
+    assert snapshot.steps[1].heartbeat_seconds is None
+    assert [s.cancellation for s in snapshot.steps] == ["wait", "wait"]
+    # Without compensations nothing changes for non-heartbeating steps.
+    plain = snapshot_of(
+        {"steps": [SLOW_EMAIL_SAGA["steps"][0] | {"compensation": None}]}
+    )
+    assert plain.steps[0].cancellation is None
+
+
+async def test_cancel_during_saga_step_compensates_after_it_finishes(
+    local_env, activity_db
+):
+    """Regression: compensations ran while a non-heartbeating step was still
+    in flight, so a correction could be sent before the email itself."""
+    events: list[str] = []
+    started = asyncio.Event()
+
+    @activity.defn(name="notify.send_email.v1")
+    async def slow_email(payload: dict) -> dict:
+        started.set()
+        await asyncio.sleep(1.5)
+        events.append("email finished")
+        return {"message_id": "m-1", "provider": "mock", "idempotency_key": "k"}
+
+    @activity.defn(name="notify.send_correction.v1")
+    async def correction(payload: dict) -> dict:
+        events.append(f"correction ({payload['forward_outcome']})")
+        return {"action": "corrected", "forward_operation_key": "k", "detail": ""}
+
+    task_queue = f"fr-{uuid.uuid4()}"
+    async with Worker(
+        local_env.client,
+        task_queue=task_queue,
+        workflows=[DynamicWorkflow],
+        activities=replacing(slow_email, correction),
+    ):
+        handle = await start(local_env, snapshot_of(SLOW_EMAIL_SAGA), {}, task_queue)
+        await asyncio.wait_for(started.wait(), 20)
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await handle.result()
+        compensation = await handle.query(DynamicWorkflow.compensation)
+
+    assert isinstance(exc_info.value.cause, CancelledError)
+    # The email finished first, so its outcome is known: completed.
+    assert events == ["email finished", "correction (completed)"]
+    assert compensation["status"] == COMPENSATED
+    assert [s["step_id"] for s in compensation["steps"]] == ["notify", "save"]
+    assert await count(activity_db, SavedReport) == 0
+
+
+async def test_cancel_is_not_lost_when_a_waiting_step_completes(local_env):
+    """Regression: with WAIT_CANCELLATION_COMPLETED, a step that completed
+    after the cancel request returned normally and the next step ran."""
+    ran: list[str] = []
+    started = asyncio.Event()
+
+    @activity.defn(name="llm.summarize.v1")
+    async def finishes_anyway(payload: dict) -> dict:
+        started.set()
+        await asyncio.sleep(1.5)  # never heartbeats: cannot see the cancel
+        ran.append("summary")
+        return {
+            "summary": "s",
+            "key_points": [],
+            "word_count": 1,
+            "model": "mock",
+        }
+
+    @activity.defn(name="llm.classify.v1")
+    async def must_not_run(payload: dict) -> dict:
+        ran.append("classify")
+        return {}
+
+    definition = {
+        "steps": [
+            {
+                "id": "summary",
+                "activity": "llm.summarize",
+                "input": {"text": "some text", "max_words": 20},
+            },
+            {
+                "id": "classify",
+                "activity": "llm.classify",
+                "input": {"text": "$steps.summary.summary", "labels": ["a", "b"]},
+            },
+        ]
+    }
+    snapshot = snapshot_of(definition, cancellation="wait")
+    task_queue = f"fr-{uuid.uuid4()}"
+    async with Worker(
+        local_env.client,
+        task_queue=task_queue,
+        workflows=[DynamicWorkflow],
+        activities=replacing(finishes_anyway, must_not_run),
+    ):
+        handle = await start(local_env, snapshot, {}, task_queue)
+        await asyncio.wait_for(started.wait(), 20)
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await handle.result()
+        history = await handle.fetch_history()
+
+    assert isinstance(exc_info.value.cause, CancelledError)
+    assert ran == ["summary"]
+    replay = await Replayer(workflows=[DynamicWorkflow]).replay_workflow(
+        history, raise_on_replay_failure=False
+    )
+    assert replay.replay_failure is None
+
+
 # --------------------------------------------------------- determinism
 
 

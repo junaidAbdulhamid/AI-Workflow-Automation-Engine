@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from urllib.parse import quote
 
 from app.api.schemas import (
@@ -14,6 +15,7 @@ from app.api.schemas import (
 )
 from app.services.execution_service import ExecutionOutcome, ExecutionView
 from app.settings import AppSettings
+from app.workflows.graph_types import COMPLETED, GraphWorkflowResult, is_graph_snapshot
 
 
 def execution_out(view: ExecutionView, settings: AppSettings) -> ExecutionOut:
@@ -43,12 +45,33 @@ def execution_out(view: ExecutionView, settings: AppSettings) -> ExecutionOut:
             result=f"/executions/{r.id}/result",
             temporal_ui=ui,
         ),
+        kind="graph" if is_graph_snapshot(r.definition_snapshot) else "steps",
     )
 
 
 def execution_result_out(outcome: ExecutionOutcome) -> ExecutionResultOut:
     result = None
-    if outcome.result is not None:
+    if isinstance(outcome.result, GraphWorkflowResult):
+        graph = outcome.result
+        # ``steps``: completed nodes in completion order, so step-oriented
+        # clients still get every output.
+        finished = sorted(
+            (n for n in graph.nodes if n.status == COMPLETED),
+            key=lambda n: n.finished_seq or 0,
+        )
+        result = ExecutionResultData(
+            steps=[
+                StepResultOut(
+                    step_id=n.node_id,
+                    activity=n.activity or n.kind,
+                    output=graph.outputs[n.node_id],
+                )
+                for n in finished
+            ],
+            output=graph.output,
+            nodes=[asdict(n) for n in graph.nodes],
+        )
+    elif outcome.result is not None:
         result = ExecutionResultData(
             steps=[
                 StepResultOut(step_id=s.step_id, activity=s.activity, output=s.output)

@@ -22,5 +22,47 @@ services:
       timeout: 3s
       retries: 30
 
+  # ---------------------------------------------------------------------
+  # Module 2.2 worker pools (optional; `docker compose --profile workers up`).
+  # Temporal itself keeps running on the host via `temporal server
+  # start-dev`; the containers reach it at host.docker.internal:7233.
+  # Each pool polls its own task queue. Every provider is a mock: nothing
+  # paid or external runs unless you change the environment below.
+  worker-orchestration:
+    profiles: ["workers"]
+    build: {context: ., dockerfile: docker/worker/Dockerfile}
+    command: ["--pools", "orchestration"]
+    environment: &worker-env
+      TEMPORAL_ADDRESS: host.docker.internal:7233
+      TEMPORAL_TASK_QUEUE: research-task-queue
+      TEMPORAL_LLM_TASK_QUEUE: llm-task-queue
+      TEMPORAL_DATA_TASK_QUEUE: data-task-queue
+      DATABASE_URL: postgresql+asyncpg://workflow:workflow@postgres:5432/workflow_engine
+      LLM_PROVIDER: mock
+      RAG_PROVIDER: mock
+      SEARCH_PROVIDER: mock
+      NOTIFY_PROVIDER: mock
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  worker-llm:
+    profiles: ["workers"]
+    build: {context: ., dockerfile: docker/worker/Dockerfile}
+    command: ["--pools", "llm"]
+    environment: *worker-env
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  worker-data:
+    profiles: ["workers"]
+    build: {context: ., dockerfile: docker/worker/Dockerfile}
+    command: ["--pools", "data"]
+    environment: *worker-env
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
 volumes:
   postgres-data:

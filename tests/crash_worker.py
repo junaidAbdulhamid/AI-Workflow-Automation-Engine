@@ -1,7 +1,7 @@
 """A throwaway worker process for tests/test_crash_recovery.py.
 
 Run as ``python -m tests.crash_worker <temporal address> <task queue>``. It
-serves DynamicWorkflow with the real activities, prints ``READY`` once
+serves DynamicWorkflow and GraphWorkflow with the real activities, prints ``READY`` once
 polling, and runs until it is killed. The test kills it with SIGKILL, so no
 graceful shutdown or cleanup happens, exactly like a crashed host.
 Configuration (database URL, mock providers, per-item delay) comes from the
@@ -18,6 +18,7 @@ from temporalio.worker import Worker
 
 from app.registry.activities import worker_activities
 from app.workflows.dynamic_workflow import DynamicWorkflow
+from app.workflows.graph_workflow import GraphWorkflow
 
 
 async def main(address: str, task_queue: str) -> None:
@@ -25,7 +26,7 @@ async def main(address: str, task_queue: str) -> None:
     async with Worker(
         client,
         task_queue=task_queue,
-        workflows=[DynamicWorkflow],
+        workflows=[DynamicWorkflow, GraphWorkflow],
         activities=worker_activities(),
     ):
         print("READY", flush=True)

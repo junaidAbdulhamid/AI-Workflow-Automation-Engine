@@ -1,0 +1,454 @@
+"""GraphWorkflow: a deterministic DAG scheduler over a frozen GraphSnapshot.
+
+Scheduling (completion-driven, no batch barriers)
+-------------------------------------------------
+Every node starts ``PENDING``. The scheduler loop:
+
+1. **Settle** pending nodes whose dependencies are all terminal, in the
+   snapshot's topological order: skip them (upstream skipped / failed, or
+   their condition is false) or mark them ``READY``. A skip cascades within
+   the same pass because dependents come later in the order.
+2. **Launch** ``READY`` nodes in topological order while fewer than
+   ``max_concurrency`` are ``RUNNING``. Each runs as its own asyncio task:
+   an activity (with its frozen retry, timeout, cancellation and task queue
+   options) or a child workflow.
+3. **Wait** until at least one running node finishes, record its outcome,
+   and go back to 1. A node therefore starts as soon as *its own*
+   dependencies are done, not when a whole "level" is done.
+
+Determinism: the loop reads only the snapshot, the execution input and
+recorded activity/child results. Completions are processed in the order
+Temporal delivers them (identical on replay), ties are broken by the
+topological order, and conditions/mappings are pure functions. Counters
+(``started_seq``/``finished_seq``) replace clock reads.
+
+Failure and cancellation
+------------------------
+- ``fail_fast`` (default): the first failure stops the graph. Running nodes
+  are cancelled (nodes that wait for cancellation are awaited to their
+  final outcome), pending nodes are skipped (``aborted``), compensations run
+  in reverse completion order, and the workflow fails with
+  ``NodeFailedError`` carrying every node's state and the original error.
+- ``finish_independent``: a failed node's dependents are skipped
+  (``upstream_failed``); unrelated branches finish. Then the workflow
+  compensates and fails the same way.
+- Workflow cancellation: running nodes are cancelled and awaited, pending
+  nodes skipped, compensations run, and the workflow ends ``CANCELED``.
+
+Retries and timeouts are Temporal's (per activity, frozen in the snapshot);
+the scheduler never retries a node itself.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict
+from datetime import timedelta
+from typing import Any
+
+from temporalio import workflow
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    ChildWorkflowError,
+    is_cancelled_exception,
+)
+
+with workflow.unsafe.imports_passed_through():
+    from app.workflows.conditions import evaluate
+    from app.workflows.dynamic_types import (
+        INVALID_DEFINITION_ERROR,
+        DefinitionSnapshot,
+        DynamicWorkflowInput,
+    )
+    from app.workflows.dynamic_workflow import (
+        DynamicWorkflow,
+        _CompletedDespiteCancel,
+        _error_type,
+        _execute_step,
+        _had_no_effect,
+        _root_cause_message,
+        _Undo,
+        run_compensations,
+    )
+    from app.workflows.graph_mapping import resolve_graph_mapping
+    from app.workflows.graph_types import (
+        CANCELLED,
+        COMPLETED,
+        FAIL_FAST,
+        FAILED,
+        JOIN_ANY,
+        MAX_GRAPH_NODES,
+        NODE_CHILD,
+        NODE_FAILED_ERROR,
+        PARENT_CLOSE_REQUEST_CANCEL,
+        PENDING,
+        READY,
+        RUNNING,
+        SKIP_ABORTED,
+        SKIP_CONDITION_FALSE,
+        SKIP_UPSTREAM_FAILED,
+        SKIP_UPSTREAM_SKIPPED,
+        SKIPPED,
+        TERMINAL_STATES,
+        GraphSnapshot,
+        GraphWorkflowInput,
+        GraphWorkflowResult,
+        NodeSnapshot,
+        NodeState,
+    )
+    from app.workflows.mapping import INPUT_MAPPING_ERROR, MappingResolutionError
+
+_OK = "ok"
+_FAILED = "failed"
+_CANCELLED = "cancelled"
+
+
+def _child_error(err: ChildWorkflowError) -> tuple[str, str]:
+    cause = err.cause
+    if isinstance(cause, ApplicationError):
+        return cause.type or "ApplicationError", cause.message
+    return type(cause).__name__ if cause else "ChildWorkflowError", str(cause or err)
+
+
+@workflow.defn
+class GraphWorkflow:
+    def __init__(self) -> None:
+        self._states: dict[str, NodeState] = {}
+        self._done: list[tuple[str, str, Any]] = []
+        self._compensation: dict[str, Any] | None = None
+        self._seq = 0
+
+    # ------------------------------------------------------------- queries
+
+    @workflow.query
+    def graph(self) -> dict[str, Any]:
+        """Live node states (Temporal is the source of truth for the API)."""
+        return {
+            "nodes": [asdict(s) for s in self._states.values()],
+            "compensation": self._compensation,
+        }
+
+    @workflow.query
+    def compensation(self) -> dict[str, Any] | None:
+        return self._compensation
+
+    # ----------------------------------------------------------------- run
+
+    @workflow.run
+    async def run(self, input: GraphWorkflowInput) -> GraphWorkflowResult:
+        snap = input.definition
+        if not 1 <= len(snap.nodes) <= MAX_GRAPH_NODES or snap.max_concurrency < 1:
+            raise ApplicationError(
+                f"Graph must have 1-{MAX_GRAPH_NODES} nodes and concurrency >= 1",
+                type=INVALID_DEFINITION_ERROR,
+                non_retryable=True,
+            )
+        order = [n.id for n in snap.nodes]
+        nodes = {n.id: n for n in snap.nodes}
+        for node in snap.nodes:
+            self._states[node.id] = NodeState(
+                node_id=node.id,
+                kind=node.kind,
+                depends_on=list(node.depends_on),
+                activity=(
+                    node.step.activity
+                    if node.step is not None
+                    else f"{node.child.workflow_name} v{node.child.workflow_version}"
+                    if node.child is not None
+                    else None
+                ),
+                task_queue=node.step.task_queue if node.step is not None else None,
+            )
+        workflow.logger.info(
+            "GraphWorkflow %s: %s v%d, %d nodes, concurrency %d, %s",
+            input.execution_id,
+            snap.workflow_name,
+            snap.workflow_version,
+            len(order),
+            snap.max_concurrency,
+            snap.failure_policy,
+        )
+
+        saga = any(n.step is not None and n.step.compensation for n in snap.nodes)
+        undo: list[_Undo] = []
+        outputs: dict[str, dict[str, Any]] = {}
+        running: dict[str, asyncio.Task[None]] = {}
+        failures: list[str] = []
+        first_error: dict[str, str] | None = None
+        aborting = False
+        cancelled = False
+
+        def abort() -> None:
+            nonlocal aborting
+            aborting = True
+            for node_id in order:
+                state = self._states[node_id]
+                if state.status in (PENDING, READY):
+                    state.status, state.skip_reason = SKIPPED, SKIP_ABORTED
+            for task in running.values():
+                task.cancel()
+
+        while True:
+            if not aborting:
+                self._settle(snap, nodes, order, input.input, outputs)
+                for node_id in order:
+                    if len(running) >= snap.max_concurrency:
+                        break
+                    if self._states[node_id].status != READY:
+                        continue
+                    node = nodes[node_id]
+                    try:
+                        node_input = resolve_graph_mapping(
+                            node.input_mapping, initial=input.input, outputs=outputs
+                        )
+                    except MappingResolutionError as err:
+                        # Nothing was started: a failure with no effect.
+                        self._finish(node_id, FAILED)
+                        self._states[node_id].error = {
+                            "type": INPUT_MAPPING_ERROR,
+                            "message": str(err),
+                        }
+                        failures.append(node_id)
+                        first_error = first_error or self._states[node_id].error
+                        if snap.failure_policy == FAIL_FAST:
+                            abort()
+                            break
+                        continue
+                    self._seq += 1
+                    self._states[node_id].status = RUNNING
+                    self._states[node_id].started_seq = self._seq
+                    running[node_id] = asyncio.create_task(
+                        self._run_node(input, node, node_input)
+                    )
+                if not aborting:
+                    # Failures above may have unblocked skips; settle again
+                    # before deciding whether anything is left to do.
+                    self._settle(snap, nodes, order, input.input, outputs)
+            if not running:
+                stuck = [n for n in order if self._states[n].status in (PENDING, READY)]
+                if aborting or not stuck:
+                    break
+                # Unreachable for a validated (acyclic) snapshot: settling
+                # decides every node whose dependencies are terminal, and
+                # READY nodes start while nothing runs. Fail loudly rather
+                # than loop forever.
+                raise ApplicationError(
+                    f"Scheduler made no progress; unresolved nodes: {stuck}",
+                    type=INVALID_DEFINITION_ERROR,
+                    non_retryable=True,
+                )
+
+            try:
+                await workflow.wait_condition(lambda: bool(self._done))
+            except asyncio.CancelledError:
+                cancelled = True
+                workflow.logger.info(
+                    "GraphWorkflow %s cancelled; stopping %d running node(s)",
+                    input.execution_id,
+                    len(running),
+                )
+                abort()
+                continue
+
+            while self._done:
+                node_id, outcome, value = self._done.pop(0)
+                running.pop(node_id, None)
+                node = nodes[node_id]
+                state = self._states[node_id]
+                compensable = node.step is not None and node.step.compensation
+                if outcome == _OK:
+                    outputs[node_id] = value
+                    self._finish(node_id, COMPLETED)
+                    if compensable:
+                        assert node.step is not None
+                        undo.append(_Undo(node.step, "completed"))
+                    continue
+                if outcome == _CANCELLED:
+                    self._finish(node_id, CANCELLED)
+                    if compensable:
+                        assert node.step is not None
+                        undo.append(_Undo(node.step, "ambiguous"))
+                    continue
+                # Failed.
+                err_type, message, no_effect = value
+                self._finish(node_id, FAILED)
+                state.error = {"type": err_type, "message": message}
+                if compensable and not no_effect:
+                    assert node.step is not None
+                    undo.append(_Undo(node.step, "ambiguous"))
+                if aborting:
+                    continue  # a node that failed while being cancelled
+                failures.append(node_id)
+                first_error = first_error or state.error
+                if snap.failure_policy == FAIL_FAST:
+                    abort()
+
+        if (cancelled or failures) and saga:
+            self._compensation = await run_compensations(undo)
+        if cancelled:
+            raise asyncio.CancelledError()
+        if failures:
+            first = failures[0]
+            assert first_error is not None
+            label = self._states[first].activity
+            details: dict[str, Any] = {
+                "failed_nodes": failures,
+                "nodes": [asdict(self._states[n]) for n in order],
+                "completed_outputs": outputs,
+                "original_error": first_error,
+            }
+            if saga:
+                details["compensation"] = self._compensation
+            raise ApplicationError(
+                f"Node '{first}' ({label}) failed: {first_error['message']}",
+                details,
+                type=NODE_FAILED_ERROR,
+                non_retryable=True,
+            )
+
+        if snap.output_node is not None:
+            output = outputs.get(snap.output_node, {})
+        else:
+            depended = {d for n in snap.nodes for d in n.depends_on}
+            output = {
+                n: outputs[n] for n in order if n not in depended and n in outputs
+            }
+        return GraphWorkflowResult(
+            execution_id=input.execution_id,
+            nodes=[self._states[n] for n in order],
+            outputs=outputs,
+            output=output,
+        )
+
+    # ------------------------------------------------------------- helpers
+
+    def _finish(self, node_id: str, status: str) -> None:
+        self._seq += 1
+        state = self._states[node_id]
+        state.status = status
+        state.finished_seq = self._seq
+
+    def _settle(
+        self,
+        snap: GraphSnapshot,
+        nodes: dict[str, NodeSnapshot],
+        order: list[str],
+        initial: dict[str, Any],
+        outputs: dict[str, dict[str, Any]],
+    ) -> None:
+        """Decide every pending node whose dependencies are all terminal."""
+        for node_id in order:
+            state = self._states[node_id]
+            if state.status != PENDING:
+                continue
+            node = nodes[node_id]
+            deps = [self._states[d].status for d in node.depends_on]
+            if not all(s in TERMINAL_STATES for s in deps):
+                continue
+            if any(s in (FAILED, CANCELLED) for s in deps) or any(
+                self._states[d].skip_reason == SKIP_UPSTREAM_FAILED
+                for d in node.depends_on
+            ):
+                state.status, state.skip_reason = SKIPPED, SKIP_UPSTREAM_FAILED
+                continue
+            skipped = [s == SKIPPED for s in deps]
+            if (node.join == JOIN_ANY and skipped and all(skipped)) or (
+                node.join != JOIN_ANY and any(skipped)
+            ):
+                state.status, state.skip_reason = SKIPPED, SKIP_UPSTREAM_SKIPPED
+                continue
+            if node.when is not None:
+                state.condition_result = evaluate(
+                    node.when, initial=initial, outputs=outputs
+                )
+                if not state.condition_result:
+                    state.status, state.skip_reason = SKIPPED, SKIP_CONDITION_FALSE
+                    continue
+            state.status = READY
+
+    async def _run_node(
+        self, input: GraphWorkflowInput, node: NodeSnapshot, node_input: dict
+    ) -> None:
+        """Run one node; report its outcome on ``self._done`` (never raises)."""
+        try:
+            if node.kind == NODE_CHILD:
+                result = await self._run_child(input, node, node_input)
+            else:
+                assert node.step is not None
+                try:
+                    result = await _execute_step(node.step, node_input)
+                except _CompletedDespiteCancel as done:
+                    result = done.result
+            self._done.append((node.id, _OK, result))
+        except ActivityError as err:
+            assert node.step is not None
+            if is_cancelled_exception(err):
+                self._done.append((node.id, _CANCELLED, None))
+            else:
+                self._done.append(
+                    (
+                        node.id,
+                        _FAILED,
+                        (
+                            _error_type(err),
+                            _root_cause_message(err),
+                            _had_no_effect(err, node.step),
+                        ),
+                    )
+                )
+        except ChildWorkflowError as err:
+            if is_cancelled_exception(err):
+                self._done.append((node.id, _CANCELLED, None))
+            else:
+                err_type, message = _child_error(err)
+                # The child compensates its own steps; for the parent the
+                # child node itself has no compensation.
+                self._done.append((node.id, _FAILED, (err_type, message, True)))
+        except asyncio.CancelledError:
+            self._done.append((node.id, _CANCELLED, None))
+
+    async def _run_child(
+        self, input: GraphWorkflowInput, node: NodeSnapshot, node_input: dict
+    ) -> dict[str, Any]:
+        child = node.child
+        assert child is not None
+        # Stable identity: the parent's workflow ID plus the node ID. A retry
+        # of the parent's workflow task (or a replay) addresses the same child.
+        child_id = f"{workflow.info().workflow_id}/{node.id}"
+        self._states[node.id].child_workflow_id = child_id
+        policy = (
+            workflow.ParentClosePolicy.REQUEST_CANCEL
+            if child.parent_close_policy == PARENT_CLOSE_REQUEST_CANCEL
+            else workflow.ParentClosePolicy.TERMINATE
+        )
+        timeout = timedelta(seconds=child.execution_timeout_seconds)
+        wait = workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED
+        execution_id = f"{input.execution_id}/{node.id}"
+        if child.kind == "graph":
+            graph_result = await workflow.execute_child_workflow(
+                GraphWorkflow.run,
+                GraphWorkflowInput(
+                    execution_id=execution_id,
+                    definition=GraphSnapshot.from_dict(child.definition),
+                    input=node_input,
+                ),
+                id=child_id,
+                parent_close_policy=policy,
+                execution_timeout=timeout,
+                cancellation_type=wait,
+            )
+            return dict(graph_result.output)
+        steps_result = await workflow.execute_child_workflow(
+            DynamicWorkflow.run,
+            DynamicWorkflowInput(
+                execution_id=execution_id,
+                definition=DefinitionSnapshot.from_dict(child.definition),
+                input=node_input,
+            ),
+            id=child_id,
+            parent_close_policy=policy,
+            execution_timeout=timeout,
+            cancellation_type=wait,
+        )
+        return dict(steps_result.output)

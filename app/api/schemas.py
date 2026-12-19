@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.registry.definitions import WorkflowDefinition
+from app.registry.graph import AnyDefinition
 
 WORKFLOW_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$"
 
@@ -31,16 +31,42 @@ class WorkflowCreate(BaseModel):
     )
 
     name: str = Field(pattern=WORKFLOW_NAME_PATTERN)
-    definition: WorkflowDefinition
+    definition: AnyDefinition = Field(
+        description="A step list ('steps') or, since Module 2.2, a graph ('nodes')."
+    )
+    shared: bool = Field(
+        default=False,
+        description="Let other owners reference this version as a child workflow.",
+    )
+
+
+class WorkflowValidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(
+        default="(unsaved)",
+        pattern=WORKFLOW_NAME_PATTERN,
+        description="The name it would be saved under (used for recursion checks).",
+    )
+    definition: AnyDefinition
+
+
+class ValidationResultOut(BaseModel):
+    valid: bool
+    kind: str
+    plan: dict[str, Any] | None = None
 
 
 class WorkflowOut(BaseModel):
     id: uuid.UUID
     name: str
     version: int
-    definition: WorkflowDefinition
+    definition: AnyDefinition
     created_at: datetime
     updated_at: datetime
+    # ---- Module 2.2 (additive) ----
+    owner: str = "local"
+    shared: bool = False
 
 
 class WorkflowList(BaseModel):
@@ -90,6 +116,8 @@ class ExecutionOut(BaseModel):
     temporal_started_at: datetime | None
     temporal_closed_at: datetime | None
     links: ExecutionLinks
+    # ---- Module 2.2 (additive) ----
+    kind: str = Field(default="steps", description="'steps' or 'graph'.")
 
 
 class ExecutionList(BaseModel):
@@ -108,12 +136,26 @@ class StepResultOut(BaseModel):
 class ExecutionResultData(BaseModel):
     steps: list[StepResultOut]
     output: dict[str, Any]
+    # ---- Module 2.2 (graph executions only) ----
+    nodes: list[dict[str, Any]] | None = None
 
 
 class ExecutionErrorOut(BaseModel):
     type: str
     message: str | None
     details: Any = None
+
+
+class ExecutionNodesOut(BaseModel):
+    execution_id: uuid.UUID
+    status: str
+    source: str = Field(
+        description="Where the states come from: 'query' (running), 'result', "
+        "'failure', or 'unavailable' (no worker to answer the query)."
+    )
+    nodes: list[dict[str, Any]] | None
+    dependencies: dict[str, list[str]]
+    compensation: dict[str, Any] | None = None
 
 
 class ActivityOut(BaseModel):
@@ -136,6 +178,8 @@ class ActivityOut(BaseModel):
     compensations: list[dict[str, Any]] = []
     idempotency: str | None = None
     mock_only: bool = False
+    # ---- Module 2.2 (additive) ----
+    pool: str = "data"
 
 
 class ActivityList(BaseModel):

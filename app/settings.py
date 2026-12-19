@@ -13,6 +13,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.config import TemporalSettings
+from app.registry.routing import TaskRoutes, make_routes
 
 
 class AppSettings(BaseSettings):
@@ -31,6 +32,14 @@ class AppSettings(BaseSettings):
     # unreachable server turns into a prompt 503 instead of a hung request.
     temporal_rpc_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
 
+    # Module 2.2 worker pools. Unset: that pool shares the main task queue,
+    # and snapshots freeze no queue (exactly the Module 2.1 behaviour).
+    temporal_llm_task_queue: str | None = None
+    temporal_data_task_queue: str | None = None
+    # Server capability policy: comma-separated permissions workflows may
+    # use (e.g. "llm:invoke,network:web_search"). Unset: all registered.
+    workflow_allowed_capabilities: str | None = None
+
     # The API has no authentication yet: only loopback clients are accepted.
     allow_non_local_clients: bool = False
 
@@ -41,6 +50,24 @@ class AppSettings(BaseSettings):
             namespace=self.temporal_namespace,
             task_queue=self.temporal_task_queue,
             ui_url=self.temporal_ui_url,
+        )
+
+    @property
+    def task_routes(self) -> TaskRoutes:
+        return make_routes(
+            self.temporal_task_queue,
+            self.temporal_llm_task_queue,
+            self.temporal_data_task_queue,
+        )
+
+    @property
+    def allowed_capabilities(self) -> frozenset[str] | None:
+        if self.workflow_allowed_capabilities is None:
+            return None
+        return frozenset(
+            c.strip()
+            for c in self.workflow_allowed_capabilities.split(",")
+            if c.strip()
         )
 
     @property

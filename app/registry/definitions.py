@@ -53,6 +53,7 @@ from app.registry.activities import (
     side_effects_allowed,
 )
 from app.registry.mapping_check import Shape, check_mapping
+from app.registry.routing import TaskRoutes
 from app.tools.registry import no_control_chars
 from app.workflows.dynamic_types import (
     CANCEL_WAIT,
@@ -262,6 +263,9 @@ class _NoInput(BaseModel):
     """Execution input of a workflow that declares none and maps step 1."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+NoInput = _NoInput
 
 
 def declared_input_model(inputs: dict[str, InputFieldSpec]) -> type[BaseModel]:
@@ -489,67 +493,89 @@ def resolve_definition(definition: WorkflowDefinition) -> list[RegisteredActivit
     return [r for r in resolved if r is not None]
 
 
+def step_snapshot(
+    *,
+    step_id: str,
+    act: RegisteredActivity,
+    input_mapping: dict[str, Any] | None,
+    compensation: RegisteredActivity | None,
+    saga: bool,
+    routes: TaskRoutes | None = None,
+) -> StepSnapshot:
+    """Freeze one activity invocation (shared by steps and graph nodes)."""
+    comp_snapshot = (
+        _compensation_snapshot(compensation) if compensation is not None else None
+    )
+    if comp_snapshot is not None and routes is not None and routes.split:
+        comp_snapshot.task_queue = routes.queue_for(compensation.pool)  # type: ignore[union-attr]
+    return StepSnapshot(
+        id=step_id,
+        activity=act.name,
+        activity_type=act.activity_type,
+        start_to_close_seconds=act.start_to_close.total_seconds(),
+        heartbeat_seconds=(act.heartbeat.total_seconds() if act.heartbeat else None),
+        retry_initial_interval_seconds=(act.retry_initial_interval.total_seconds()),
+        retry_maximum_interval_seconds=(act.retry_maximum_interval.total_seconds()),
+        retry_max_attempts=act.retry_max_attempts,
+        activity_version=act.version,
+        category=act.category,
+        # Deep copy via JSON: the snapshot must not alias the request.
+        input_mapping=(
+            json.loads(json.dumps(input_mapping)) if input_mapping is not None else None
+        ),
+        non_retryable_error_types=(
+            list(act.non_retryable_errors)
+            if act.non_retryable_errors is not None
+            else None
+        ),
+        retry_backoff_coefficient=act.retry_backoff_coefficient,
+        schedule_to_close_seconds=(
+            act.schedule_to_close.total_seconds() if act.schedule_to_close else None
+        ),
+        schedule_to_start_seconds=(
+            act.schedule_to_start.total_seconds() if act.schedule_to_start else None
+        ),
+        # Wait for the activity's final outcome on cancellation when
+        # it can learn of it (heartbeats), and for every step of a
+        # Saga: compensations must not run while a forward step is
+        # still in flight (a correction could precede the email).
+        cancellation=CANCEL_WAIT if (act.heartbeat or saga) else None,
+        retry_policy_id=act.retry.policy_id,
+        timeout_policy_id=act.timeouts.policy_id,
+        side_effects=act.side_effects,
+        no_effect_error_types=list(act.no_effect_errors),
+        compensation=comp_snapshot,
+        # Module 2.2: frozen only when worker pools use separate queues, so
+        # default deployments produce exactly the Module 2.1 snapshot.
+        task_queue=(
+            routes.queue_for(act.pool) if routes is not None and routes.split else None
+        ),
+    )
+
+
 def build_snapshot(
-    *, workflow_id: str, name: str, version: int, definition: WorkflowDefinition
+    *,
+    workflow_id: str,
+    name: str,
+    version: int,
+    definition: WorkflowDefinition,
+    routes: TaskRoutes | None = None,
 ) -> DefinitionSnapshot:
     """Resolve a definition into the immutable snapshot an execution runs."""
     activities = resolve_definition(definition)
+    saga = any(step.compensation is not None for step in definition.steps)
     return DefinitionSnapshot(
         workflow_id=workflow_id,
         workflow_name=name,
         workflow_version=version,
         steps=[
-            StepSnapshot(
-                id=step.id,
-                activity=act.name,
-                activity_type=act.activity_type,
-                start_to_close_seconds=act.start_to_close.total_seconds(),
-                heartbeat_seconds=(
-                    act.heartbeat.total_seconds() if act.heartbeat else None
-                ),
-                retry_initial_interval_seconds=(
-                    act.retry_initial_interval.total_seconds()
-                ),
-                retry_maximum_interval_seconds=(
-                    act.retry_maximum_interval.total_seconds()
-                ),
-                retry_max_attempts=act.retry_max_attempts,
-                activity_version=act.version,
-                category=act.category,
-                # Deep copy via JSON: the snapshot must not alias the request.
-                input_mapping=(
-                    json.loads(json.dumps(step.input))
-                    if step.input is not None
-                    else None
-                ),
-                non_retryable_error_types=(
-                    list(act.non_retryable_errors)
-                    if act.non_retryable_errors is not None
-                    else None
-                ),
-                retry_backoff_coefficient=act.retry_backoff_coefficient,
-                schedule_to_close_seconds=(
-                    act.schedule_to_close.total_seconds()
-                    if act.schedule_to_close
-                    else None
-                ),
-                schedule_to_start_seconds=(
-                    act.schedule_to_start.total_seconds()
-                    if act.schedule_to_start
-                    else None
-                ),
-                # Heartbeating activities learn of cancellation, so the
-                # workflow can wait for them to stop before compensating.
-                cancellation=CANCEL_WAIT if act.heartbeat else None,
-                retry_policy_id=act.retry.policy_id,
-                timeout_policy_id=act.timeouts.policy_id,
-                side_effects=act.side_effects,
-                no_effect_error_types=list(act.no_effect_errors),
-                compensation=(
-                    _compensation_snapshot(comp)
-                    if (comp := resolve_compensation(step, act)) is not None
-                    else None
-                ),
+            step_snapshot(
+                step_id=step.id,
+                act=act,
+                input_mapping=step.input,
+                compensation=resolve_compensation(step, act),
+                saga=saga,
+                routes=routes,
             )
             for step, act in zip(definition.steps, activities, strict=True)
         ],
@@ -584,6 +610,11 @@ def _validate(model: type[BaseModel], payload: Any) -> dict[str, Any]:
             err.errors(include_url=False, include_input=False)
         ) from None
     return validated.model_dump(mode="json")
+
+
+def validate_payload(model: type[BaseModel], payload: Any) -> dict[str, Any]:
+    """Validate an execution input against ``model`` (size-bounded)."""
+    return _validate(model, payload)
 
 
 def validate_initial_input(first: RegisteredActivity, payload: Any) -> dict[str, Any]:

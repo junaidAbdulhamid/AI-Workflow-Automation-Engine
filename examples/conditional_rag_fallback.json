@@ -1,0 +1,110 @@
+{
+  "description": "Module 2.2: conditional RAG fallback. The knowledge base answers first. If it abstains or cites nothing, the web-search branch runs instead; otherwise the knowledge-base branch does. The 'answer' node joins the branches with join 'any' and takes whichever summary exists via $coalesce. The routing decision is a declarative condition over the recorded RAG output: no code, no LLM call in the workflow.",
+  "name": "rag-with-web-fallback",
+  "definition": {
+    "inputs": {
+      "question": {
+        "type": "string",
+        "max_length": 200
+      }
+    },
+    "nodes": [
+      {
+        "id": "kb",
+        "activity": "rag.query",
+        "input": {
+          "question": "$input.question"
+        }
+      },
+      {
+        "id": "from_kb",
+        "activity": "llm.summarize",
+        "depends_on": [
+          "kb"
+        ],
+        "when": {
+          "not": {
+            "any": [
+              {
+                "ref": "$steps.kb.abstained",
+                "op": "eq",
+                "value": true
+              },
+              {
+                "ref": "$steps.kb.citations",
+                "op": "empty"
+              }
+            ]
+          }
+        },
+        "input": {
+          "text": "$steps.kb.answer",
+          "focus": "$input.question",
+          "max_words": 80
+        }
+      },
+      {
+        "id": "web",
+        "activity": "tools.web_search",
+        "depends_on": [
+          "kb"
+        ],
+        "when": {
+          "any": [
+            {
+              "ref": "$steps.kb.abstained",
+              "op": "eq",
+              "value": true
+            },
+            {
+              "ref": "$steps.kb.citations",
+              "op": "empty"
+            }
+          ]
+        },
+        "input": {
+          "query": "$input.question",
+          "max_results": 3
+        }
+      },
+      {
+        "id": "from_web",
+        "activity": "llm.summarize",
+        "depends_on": [
+          "web"
+        ],
+        "input": {
+          "text": "$steps.web.results.0.snippet",
+          "focus": "$input.question",
+          "max_words": 80
+        }
+      },
+      {
+        "id": "answer",
+        "activity": "llm.generate_report",
+        "depends_on": [
+          "from_kb",
+          "from_web"
+        ],
+        "join": "any",
+        "input": {
+          "topic": "$input.question",
+          "analysis": {
+            "$coalesce": [
+              "$steps.from_kb.summary",
+              "$steps.from_web.summary"
+            ]
+          },
+          "rag_answer": "$steps.kb.answer",
+          "audience": "support",
+          "max_words": 300
+        }
+      }
+    ],
+    "output": "answer"
+  },
+  "example_input": {
+    "question": "What is the travel reimbursement policy?"
+  },
+  "note": "The mock RAG provider always answers with citations, so locally the knowledge-base branch is taken. tests/test_api_graph.py forces the fallback with a stub that abstains."
+}

@@ -4,7 +4,8 @@ Operation identity
 ------------------
 ``operation_key()`` is ``<workflow id>/<activity id>``. Both are identical on
 every retry of the same activity. DynamicWorkflow uses the step ID as the
-activity ID (``compensate-<step id>`` for compensations), and its workflow ID
+activity ID (``compensate:<step id>`` for compensations; executions that
+started compensating before this change keep ``compensate-<step id>``), and its workflow ID
 is ``dynamic-execution-<execution id>``, so the key names exactly one logical
 operation of one execution. It deliberately ignores the attempt number and
 the run ID.

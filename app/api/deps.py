@@ -40,6 +40,8 @@ def get_execution_service(
         client,
         task_queue=settings.temporal_task_queue,
         rpc_timeout_seconds=settings.temporal_rpc_timeout_seconds,
+        routes=settings.task_routes,
+        allowed_capabilities=settings.allowed_capabilities,
     )
 
 

@@ -3,8 +3,11 @@
 Crash recovery, step by step:
 
 1. Each document's summary is written to ``activity_checkpoints`` (keyed by
-   the operation identity and item index) **before** the heartbeat that
-   reports it as done. The recorded progress therefore never runs ahead of
+   the operation identity plus a hash of the input, and the item index)
+   **before** the heartbeat that reports it as done. The input hash means a
+   re-run of the same step with different documents (for example after a
+   workflow reset, when an upstream LLM step produced other text) never
+   reuses the old summaries. The recorded progress therefore never runs ahead of
    durable state.
 2. A retry, whether after a worker crash, a heartbeat timeout or a
    retryable error, reads ``activity.info().heartbeat_details``, which hold
@@ -41,7 +44,7 @@ from app.activities.common import (
     raise_for_unexpected,
 )
 from app.activities.heartbeat import heartbeating, recorded_progress
-from app.activities.idempotency import operation_key
+from app.activities.idempotency import operation_key, request_hash
 from app.activities.llm import SummaryDraft
 from app.activities.persistence import session_factory
 from app.activities.saga_schemas import (
@@ -58,6 +61,11 @@ from app.integrations.settings import get_ai_settings
 from app.integrations.types import clip
 
 SUMMARIZE_BATCH_TYPE = "llm.summarize_batch.v1"
+
+
+def checkpoint_key(data: SummarizeBatchInput) -> str:
+    """The operation identity, qualified by what is being processed."""
+    return f"{operation_key()}#{request_hash(data.model_dump(mode='json'))[:16]}"
 
 
 async def _load_checkpoints(key: str, below: int) -> dict[int, dict]:
@@ -100,7 +108,7 @@ def _resume_point(total: int) -> int:
 async def summarize_batch_activity(payload: dict) -> dict:
     data = parse_step_input(SummarizeBatchInput, payload)
     settings = get_ai_settings()
-    key = operation_key()
+    key = checkpoint_key(data)
     total = len(data.documents)
     try:
         llm = factory.build_llm_provider()
@@ -111,7 +119,11 @@ async def summarize_batch_activity(payload: dict) -> dict:
             stored = await _load_checkpoints(key, resume)
             # Trust only a contiguous prefix that is actually persisted.
             start = 0
-            while start < resume and start in stored:
+            while (
+                start < resume
+                and start in stored
+                and stored[start].get("id") == data.documents[start].id
+            ):
                 start += 1
             results = [stored[i] for i in range(start)]
             if start != resume:

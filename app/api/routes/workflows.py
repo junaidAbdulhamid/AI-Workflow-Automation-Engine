@@ -12,9 +12,17 @@ from app.api.presenters import execution_out
 from app.api.schemas import (
     ExecuteRequest,
     ExecutionOut,
+    ValidationResultOut,
     WorkflowCreate,
     WorkflowList,
     WorkflowOut,
+    WorkflowValidate,
+)
+from app.registry.graph import (
+    DEFAULT_OWNER,
+    OWNER_PATTERN,
+    definition_kind,
+    describe_plan,
 )
 from app.services import workflow_service
 
@@ -22,17 +30,63 @@ router = APIRouter(prefix="/workflows", tags=["workflows"])
 
 IDEMPOTENCY_KEY_PATTERN = r"^[\x21-\x7e]{1,255}$"  # printable ASCII, no spaces
 
+OwnerHeader = Annotated[
+    str,
+    Header(
+        alias="X-Owner",
+        pattern=OWNER_PATTERN,
+        description="Owner of the workflow (default 'local'). Child workflow "
+        "references are checked against it. Not authentication: the API has "
+        "none yet and accepts loopback clients only.",
+    ),
+]
+
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=WorkflowOut)
 async def create_workflow(
-    body: WorkflowCreate, session: SessionDep, response: Response
+    body: WorkflowCreate,
+    session: SessionDep,
+    settings: SettingsDep,
+    response: Response,
+    owner: OwnerHeader = DEFAULT_OWNER,
 ) -> WorkflowOut:
     """Validate and store a definition. Re-posting a name creates a new version."""
     record = await workflow_service.create_workflow(
-        session, name=body.name, definition=body.definition
+        session,
+        name=body.name,
+        definition=body.definition,
+        owner=owner,
+        shared=body.shared,
+        allowed_capabilities=settings.allowed_capabilities,
     )
     response.headers["Location"] = f"/workflows/{record.id}"
     return WorkflowOut.model_validate(record, from_attributes=True)
+
+
+@router.post("/validate", response_model=ValidationResultOut)
+async def validate_workflow(
+    body: WorkflowValidate,
+    session: SessionDep,
+    settings: SettingsDep,
+    owner: OwnerHeader = DEFAULT_OWNER,
+) -> ValidationResultOut:
+    """Validate without storing. 200 with the execution plan, or 422 with issues.
+
+    For graphs the plan lists the topological order and the levels of nodes
+    that may run concurrently.
+    """
+    graph = await workflow_service.validate_any(
+        session,
+        body.definition,
+        name=body.name,
+        owner=owner,
+        allowed_capabilities=settings.allowed_capabilities,
+    )
+    return ValidationResultOut(
+        valid=True,
+        kind=definition_kind(body.definition),
+        plan=describe_plan(graph) if graph is not None else None,
+    )
 
 
 @router.get("", response_model=WorkflowList)

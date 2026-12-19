@@ -138,9 +138,9 @@ async def test_same_identity_with_a_different_request_is_refused(activity_db):
 
 async def test_compensation_deletes_and_is_idempotent(activity_db):
     await env("save").run(save_report_activity, REPORT)
-    undo = env("compensate-save")
+    undo = env("compensate:save")
     first = await undo.run(delete_report_activity, compensation("save"))
-    again = await env("compensate-save", attempt=2).run(
+    again = await env("compensate:save", attempt=2).run(
         delete_report_activity, compensation("save")
     )
     assert first["action"] == "undone" and again == first
@@ -150,7 +150,7 @@ async def test_compensation_deletes_and_is_idempotent(activity_db):
 
 async def test_late_forward_attempt_after_compensation_is_refused(activity_db):
     """Ambiguous forward step: compensated before it (maybe) ran."""
-    result = await env("compensate-save").run(
+    result = await env("compensate:save").run(
         delete_report_activity, compensation("save", "ambiguous")
     )
     assert result["action"] == "nothing_to_undo"
@@ -276,10 +276,10 @@ async def test_invalid_recipient_is_rejected_before_any_side_effect(activity_db)
 
 async def test_correction_compensates_a_sent_email_once(activity_db):
     await env("notify").run(send_email_activity, EMAIL)
-    first = await env("compensate-notify").run(
+    first = await env("compensate:notify").run(
         send_correction_activity, compensation("notify")
     )
-    again = await env("compensate-notify", attempt=2).run(
+    again = await env("compensate:notify", attempt=2).run(
         send_correction_activity, compensation("notify")
     )
     assert first["action"] == "corrected" and again == first
@@ -299,7 +299,7 @@ async def test_correction_for_an_unsent_email_does_nothing(activity_db):
     )
     with pytest.raises(ApplicationError):
         await env("notify").run(send_email_activity, EMAIL)  # left pending
-    result = await env("compensate-notify").run(
+    result = await env("compensate:notify").run(
         send_correction_activity, compensation("notify", "ambiguous")
     )
     assert result["action"] == "nothing_to_undo"  # lookup: never accepted
@@ -387,6 +387,26 @@ async def test_batch_ignores_progress_for_a_different_input(activity_db, batch_l
     retry = env("batch", attempt=2, heartbeat_details=[{"next_index": 2, "total": 9}])
     out = await retry.run(summarize_batch_activity, DOCS)
     assert out["resumed_from"] == 0
+
+
+async def test_batch_never_reuses_checkpoints_of_a_different_input(
+    activity_db, batch_llm
+):
+    """Regression: same operation identity, new documents (e.g. after a reset)."""
+    await env("batch").run(summarize_batch_activity, DOCS)
+    other = {
+        "documents": [
+            {"id": f"new-{i}", "text": f"Fresh text {i} about rockets. " * 3}
+            for i in range(4)
+        ],
+        "max_words": 20,
+    }
+    batch_llm.calls.clear()
+    retry = env("batch", attempt=2, heartbeat_details=[{"next_index": 4, "total": 4}])
+    out = await retry.run(summarize_batch_activity, other)
+    assert [s["id"] for s in out["summaries"]] == [d["id"] for d in other["documents"]]
+    assert out["resumed_from"] == 0
+    assert len(batch_llm.calls) == 4
 
 
 async def test_batch_llm_quota_is_non_retryable(activity_db, monkeypatch):

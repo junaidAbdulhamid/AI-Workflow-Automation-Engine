@@ -1,0 +1,94 @@
+{
+  "description": "Module 2.2: parallel company research. Four independent research nodes fan out (web search, knowledge base, research agent, plus a summary that waits only for the search), then fan in to one report, which is validated. Completion-driven: 'web_summary' starts as soon as 'web' finishes, without waiting for the slower agent.",
+  "name": "parallel-company-research",
+  "definition": {
+    "inputs": {
+      "company": {
+        "type": "string",
+        "max_length": 100
+      },
+      "question": {
+        "type": "string",
+        "max_length": 300
+      }
+    },
+    "max_concurrency": 3,
+    "capabilities": [
+      "llm:invoke",
+      "network:rag_service",
+      "network:web_search"
+    ],
+    "nodes": [
+      {
+        "id": "web",
+        "activity": "tools.web_search",
+        "input": {
+          "query": "$input.company",
+          "max_results": 3
+        }
+      },
+      {
+        "id": "kb",
+        "activity": "rag.query",
+        "input": {
+          "question": "$input.question"
+        }
+      },
+      {
+        "id": "agent",
+        "activity": "agent.research",
+        "input": {
+          "topic": "$input.company",
+          "use_web": true,
+          "use_rag": false,
+          "min_sources": 2
+        }
+      },
+      {
+        "id": "web_summary",
+        "activity": "llm.summarize",
+        "depends_on": [
+          "web"
+        ],
+        "input": {
+          "text": "$steps.web.results.0.snippet",
+          "max_words": 60
+        }
+      },
+      {
+        "id": "report",
+        "activity": "llm.generate_report",
+        "depends_on": [
+          "agent",
+          "kb",
+          "web_summary"
+        ],
+        "input": {
+          "topic": "$input.company",
+          "findings": "$steps.agent.findings",
+          "analysis": "$steps.web_summary.summary",
+          "sources": "$steps.agent.sources",
+          "rag_answer": "$steps.kb.answer",
+          "rag_citations": "$steps.kb.citations"
+        }
+      },
+      {
+        "id": "check",
+        "activity": "report.validate",
+        "depends_on": [
+          "report"
+        ],
+        "input": {
+          "report": "$steps.report",
+          "min_sections": 1,
+          "require_citations": false
+        }
+      }
+    ],
+    "output": "check"
+  },
+  "example_input": {
+    "company": "Acme Corp",
+    "question": "What does Acme Corp sell and to whom?"
+  }
+}

@@ -11,7 +11,8 @@ Compatibility: fields added after Module 1.2 all have defaults, and their
 defaults reproduce the earlier behaviour exactly (no mapping -> previous
 output is the next input; no frozen error list -> the 1.2 constant; no
 schedule-to-close / schedule-to-start / cancellation setting -> the SDK
-defaults; no compensation -> no Saga). Snapshots stored by 1.2 and 1.3
+defaults; no compensation -> no Saga; no task queue -> the workflow's own
+queue). Snapshots stored by 1.2 and 1.3
 therefore load unchanged and replay to the same commands.
 """
 
@@ -63,6 +64,8 @@ class CompensationSnapshot:
     non_retryable_error_types: list[str] | None = None
     retry_policy_id: str | None = None
     timeout_policy_id: str | None = None
+    # ---- Module 2.2: frozen worker pool queue (None = the workflow's queue)
+    task_queue: str | None = None
 
 
 @dataclass
@@ -93,6 +96,10 @@ class StepSnapshot:
     # Failure types proving the step had no effect (no compensation needed).
     no_effect_error_types: list[str] | None = None
     compensation: CompensationSnapshot | None = None
+    # ---- Module 2.2 addition (default == Module 2.1 behaviour) ----
+    # Task queue of the worker pool that runs this activity, frozen from the
+    # validated routing configuration. None: the workflow's own task queue.
+    task_queue: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StepSnapshot:

@@ -1,0 +1,81 @@
+{
+  "description": "Module 2.2: nested financial research. 'company-financials' (an ordinary sequential workflow) is reused as a child workflow node twice, in parallel, for two companies. Children are pinned to an immutable version; each runs as its own Temporal child workflow with a stable ID (<parent workflow id>/<node id>). A comparison node fans in on both children's outputs.",
+  "children": [
+    {
+      "name": "company-financials",
+      "definition": {
+        "steps": [
+          {
+            "id": "research",
+            "activity": "research_company"
+          },
+          {
+            "id": "analyze",
+            "activity": "analyze_research"
+          },
+          {
+            "id": "report",
+            "activity": "generate_report"
+          }
+        ]
+      }
+    }
+  ],
+  "name": "peer-financial-comparison",
+  "definition": {
+    "inputs": {
+      "company_a": {
+        "type": "string",
+        "max_length": 100
+      },
+      "company_b": {
+        "type": "string",
+        "max_length": 100
+      }
+    },
+    "nodes": [
+      {
+        "id": "a",
+        "workflow": {
+          "name": "company-financials",
+          "version": 1,
+          "parent_close_policy": "terminate"
+        },
+        "input": {
+          "company_name": "$input.company_a"
+        }
+      },
+      {
+        "id": "b",
+        "workflow": {
+          "name": "company-financials",
+          "version": 1,
+          "parent_close_policy": "terminate"
+        },
+        "input": {
+          "company_name": "$input.company_b"
+        }
+      },
+      {
+        "id": "compare",
+        "activity": "llm.generate_report",
+        "depends_on": [
+          "a",
+          "b"
+        ],
+        "input": {
+          "topic": "$input.company_a",
+          "analysis": "$steps.a.summary",
+          "rag_answer": "$steps.b.summary",
+          "audience": "investment committee"
+        }
+      }
+    ],
+    "output": "compare"
+  },
+  "example_input": {
+    "company_a": "Acme Corp",
+    "company_b": "Globex"
+  },
+  "note": "Create the child first (POST /workflows with the 'children' entry) and use the version it returns in 'workflow.version'."
+}

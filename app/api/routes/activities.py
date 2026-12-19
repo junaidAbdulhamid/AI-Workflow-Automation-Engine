@@ -56,6 +56,7 @@ async def list_activities() -> ActivityList:
                 compensations=[{"name": n, "version": v} for n, v in act.compensations],
                 idempotency=act.idempotency,
                 mock_only=act.mock_only,
+                pool=act.pool,
             )
         )
     return ActivityList(items=items)

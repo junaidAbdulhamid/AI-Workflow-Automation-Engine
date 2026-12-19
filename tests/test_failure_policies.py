@@ -377,7 +377,9 @@ def test_saga_definition_snapshots_policies_and_compensations():
     assert summary.timeout_policy_id == "llm@v1"
     assert summary.schedule_to_close_seconds == 240
     assert summary.cancellation == CANCEL_WAIT  # it heartbeats
-    assert save.cancellation is None  # no heartbeat: cannot acknowledge
+    # No heartbeat, but in a Saga every step is awaited to its final outcome
+    # on cancellation, so compensations never overlap a running step.
+    assert save.cancellation == CANCEL_WAIT
     assert save.side_effects == "write_internal"
     assert save.compensation.activity_type == "records.delete_report.v1"
     assert save.compensation.retry_policy_id == "compensation@v1"

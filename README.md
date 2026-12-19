@@ -7,6 +7,7 @@ An AI automation engine powered by [Temporal](https://temporal.io). It gives AI 
 - **Module 1.3: AI Agent Integration.** LLM activities (OpenAI async SDK), a bounded LangGraph research agent, an HTTP client for the Agentic RAG service, an approved web-search tool, a versioned activity registry, and `$input` / `$steps` input mapping between steps. [Jump to Module 1.3](#module-13-ai-agent-integration).
 
 - **Module 2.1: Failure Recovery and Fault Tolerance.** Versioned retry and timeout policies, an error catalog that classifies every failure, reusable heartbeats with checkpointed resume, an idempotency ledger in PostgreSQL, and Saga compensation in `DynamicWorkflow`. [Jump to Module 2.1](#module-21-failure-recovery-and-fault-tolerance).
+- **Module 2.2: Advanced Workflow Orchestration.** Graph (DAG) workflow definitions with explicit dependencies, declarative conditions, branch joins and versioned child workflows; a deterministic, completion-driven scheduler (`GraphWorkflow`) with bounded concurrency, fail-fast or finish-independent failure handling and Saga compensation; separate orchestration, LLM and data worker pools on Temporal task queues. [Jump to Module 2.2](#module-22-advanced-workflow-orchestration).
 
 Modules 1.1 and 1.2 use simulated activities only. Module 1.3's AI activities default to deterministic **mock** providers, so nothing paid or external runs until you switch a provider on in `.env`. Module 2.1's notification activity has **only** a mock provider: no real e-mail can be sent.
 
@@ -821,9 +822,10 @@ All backoff coefficients are 2.0. The v1 values of the first five policies are e
 ## Cancellation
 
 - Cancelling an execution (`temporal workflow cancel --workflow-id ...`, or from the UI) cancels the step that is running.
-- For steps that heartbeat, the snapshot freezes `WAIT_CANCELLATION_COMPLETED`. The workflow waits until the activity acknowledges, so compensation starts only after the step has really stopped.
+- For steps that heartbeat, and for **every step of a Saga** (a definition that declares any compensation), the snapshot freezes `WAIT_CANCELLATION_COMPLETED`. The workflow waits for the activity's final outcome, so compensation starts only after the step has really stopped. A Saga step that doesn't heartbeat can't be interrupted, so the workflow waits for it to finish (bounded by its timeouts). Without this, a correction e-mail could be sent before the e-mail it corrects.
+- If a waited-on step *completes* after the cancel request (it never saw the request, or finished first), the step is recorded as completed, its compensation runs with outcome `completed`, and the execution still ends `CANCELED`. Before this fix the SDK returned the result and the workflow went on to the next step, silently dropping the cancellation. Histories recorded before the fix keep the old behaviour on replay (patch `cancel-after-step-completion`).
 - Activities cancel cooperatively. The heartbeat loop delivers the request, a `CancelledError` surfaces at the next `await`, `finally` blocks run, and the background heartbeat task is cancelled and awaited (`heartbeating()` guarantees this).
-- Steps that don't heartbeat can't be interrupted. The workflow then stops waiting (`TRY_CANCEL`), and the activity finishes or times out on its own.
+- Outside a Saga, steps that don't heartbeat can't be interrupted. The workflow then stops waiting (`TRY_CANCEL`), and the activity finishes or times out on its own.
 - Snapshots that declare compensations run them on cancellation, in reverse order, before the execution ends as `CANCELED`. The outcome is available from the `compensation` workflow query: `temporal workflow query --workflow-id <id> --type compensation`.
 - Pre-2.1 snapshots keep their old cancellation behaviour unchanged.
 
@@ -835,8 +837,8 @@ All backoff coefficients are 2.0. The v1 values of the first five policies are e
 - `recorded_progress(Model)` reads `activity.info().heartbeat_details` on a retry and validates it. If nothing was recorded, or the details are malformed, it returns `None` and the caller starts from durable state.
 
 **`llm.summarize_batch` (checkpointed resume):**
-1. It writes each document's summary to `activity_checkpoints` (keyed by operation identity and item index) **before** the heartbeat that reports the item done. Recorded progress therefore never runs ahead of stored results.
-2. A retry reads the recorded `next_index`, loads the checkpoints below it, and continues. It trusts only a contiguous prefix that is actually stored. If the details point past a missing checkpoint, it restarts at the gap.
+1. It writes each document's summary to `activity_checkpoints` (keyed by operation identity plus a hash of the input, and item index) **before** the heartbeat that reports the item done. Recorded progress therefore never runs ahead of stored results.
+2. The input hash means a re-run of the same step with *different* documents (for example after a workflow reset, when an upstream LLM step produced other text) never reuses old summaries. Each resumed item's stored ID must also match the input. A retry reads the recorded `next_index`, loads the checkpoints below it, and continues. It trusts only a contiguous prefix that is actually stored. If the details point past a missing checkpoint, it restarts at the gap.
 3. Recorded progress can **lag** the checkpoints: the SDK sends heartbeats at most every 0.8 × the heartbeat timeout, and a crash can land between a write and the next send. Items after the recorded index are then processed again (their LLM call is repeated: at-least-once), but the checkpoint insert is `ON CONFLICT DO NOTHING`, so the output keeps the first stored result.
 
 **What heartbeat details do not do:**
@@ -847,7 +849,7 @@ All backoff coefficients are 2.0. The v1 values of the first five policies are e
 
 **Operation identity.** `operation_key()` is `<workflow id>/<activity id>`:
 - The workflow ID is `dynamic-execution-<execution id>`.
-- DynamicWorkflow uses the step ID as the activity ID, and `compensate-<step id>` for a compensation.
+- DynamicWorkflow uses the step ID as the activity ID, and `compensate:<step id>` for a compensation. Step IDs can't contain `:`, so the two never collide. (The original `compensate-<step id>` collided with a step actually named `compensate-save`; executions that compensated before the fix keep the old ID on replay, patch `compensation-activity-id-colon`.)
 - The key is identical on every retry of the same step and differs for every other step or execution.
 - It ignores the attempt number and run ID. A reset run with a *changed* request hits `IdempotencyConflict` instead of silently doing something different.
 
@@ -1015,7 +1017,7 @@ Paid APIs and external side effects are mocked in every test: conftest forces mo
 | `test_failure_recovery_workflow.py` | **Transient failures then success**, **permanent failure not retried**, **retry exhaustion** (then ambiguous compensation), **start-to-close timeout**, **heartbeat timeout** with resume from details while the zombie attempt still runs, schedule-to-close budget, schedule-to-start with no worker, **successful compensation** in reverse order (DB + mock e-mail + query), **partial** and **failed compensation** with the original failure preserved, unknowable external outcome escalated, no compensation for provably effect-free failures, lost acknowledgement sends once, **cancellation** with heartbeat cleanup and compensation, deterministic replay of a compensated history |
 | `test_crash_recovery.py` | **Worker crash recovery**: SIGKILL a worker subprocess mid-batch; attempt 2 resumes from recorded progress, reprocesses only the rest, and history shows a heartbeat timeout |
 | `test_api_failure_recovery.py` | `GET /activities` policy and compensation metadata, compensation stored as posted, 422 for unregistered compensations, the Saga example end to end (success and compensated failure) through the API |
-| `test_replay_compat.py` | **Existing workflow compatibility**: 1.2 and two 1.3 recorded histories replay; 1.3 snapshots load without Saga settings |
+| `test_replay_compat.py` | **Existing workflow compatibility**: 1.2 and two 1.3 recorded histories replay; 1.3 snapshots load without Saga settings. Since Module 2.2 also three 2.1 histories |
 
 ## Limitations (Module 2.1)
 
@@ -1026,3 +1028,302 @@ Paid APIs and external side effects are mocked in every test: conftest forces mo
 - Definitions cannot override retry or timeout policies per step. They come from the registry version.
 - Ledger keys ignore the run ID. A Temporal reset that re-runs a completed side-effect step returns the recorded result instead of performing it again.
 - Parallel execution, conditional branching, human approval and a frontend are out of scope for this module.
+
+---
+
+# Module 2.2: Advanced Workflow Orchestration
+
+Module 2.2 adds **graph workflows**. A definition can now be a DAG of `nodes` with explicit dependencies, declarative conditions, branch joins and versioned child workflows. A new `GraphWorkflow` schedules it inside Temporal, deterministically, running independent nodes concurrently and starting each node as soon as its own dependencies are done.
+
+Sequential `steps` definitions are unchanged. They are stored, validated and executed exactly as before (on `DynamicWorkflow`), and the API accepts either kind.
+
+## Architecture
+
+```
+                 POST /workflows (X-Owner)            POST /workflows/{id}/execute
+                 POST /workflows/validate                       │
+                          │                                     ▼
+ ┌────────────────────────▼─────────────────────────────────────────────────────────┐
+ │ API (FastAPI)                                                                    │
+ │  parse_definition ── "steps" ──▶ resolve_definition / build_snapshot   (1.2–2.1) │
+ │        └──────────── "nodes" ──▶ compile_graph  (app/registry/graph.py)          │
+ │             • structure: ids, depends_on, Kahn topological sort, cycles          │
+ │             • registry: activities, versions, side effects, compensations        │
+ │             • capabilities: server policy ∩ declared; children may not escalate  │
+ │             • mappings + conditions: types, upstream-only, may-be-skipped        │
+ │             • children: load_children (DB, one query per level) → owner/shared,  │
+ │               recursion, depth ≤ 3, child compiled and EMBEDDED in the snapshot  │
+ │             • routing: activity pool → task queue, frozen per node               │
+ │  ExecutionRecord.definition_snapshot = GraphSnapshot (kind "graph", v4)          │
+ └────────────────────────┬─────────────────────────────────────────────────────────┘
+                          │ start_workflow(GraphWorkflow, snapshot, input)
+                          ▼
+ ┌──────────────────────────────── Temporal ────────────────────────────────────────┐
+ │ orchestration queue (TEMPORAL_TASK_QUEUE)                                        │
+ │   GraphWorkflow ── scheduler loop ──┬─ activity tasks ──▶ llm queue  ──▶ LLM pool  │
+ │   (no I/O, no clock, no DB)         ├─ activity tasks ──▶ data queue ──▶ data pool │
+ │                                     └─ child workflows (GraphWorkflow /          │
+ │                                        DynamicWorkflow), id = <parent>/<node>    │
+ │   queries: graph (node states), compensation                                     │
+ └──────────────────────────────────────────────────────────────────────────────────┘
+                          │
+ GET /executions/{id}/nodes ── running: `graph` query ── closed: result / failure details
+```
+
+| File | Role |
+|---|---|
+| `app/registry/graph.py` | Graph schema (`GraphDefinition`, `GraphNode`, `ChildWorkflowRef`), `AnyDefinition` (steps or graph), validation and compilation to a `GraphSnapshot`, `describe_plan` |
+| `app/workflows/graph_types.py` | The snapshot contract (`GraphSnapshot`, `NodeSnapshot`, `ChildSnapshot`, `NodeState`, `GraphWorkflowResult`), states and limits |
+| `app/workflows/graph_workflow.py` | `GraphWorkflow`: the scheduler |
+| `app/workflows/conditions.py` | Declarative condition grammar, structural checks and evaluation (pure) |
+| `app/workflows/graph_mapping.py` | Graph input mapping: the step mapping syntax plus `$coalesce` (pure) |
+| `app/registry/routing.py` | Worker pools, `CATEGORY_POOL`, queue configuration and validation |
+| `app/services/workflow_service.py` | `load_children`, `compile_graph_definition`, `validate_any`, ownership on create |
+| `app/services/execution_service.py` | Starts `GraphWorkflow` for graph snapshots; `get_nodes` |
+| `app/temporal/worker.py` | `--pools` (orchestration, llm, data) |
+| `migrations/versions/20261214_c4e8a1d2b6f3_workflow_ownership.py` | `workflows.owner`, `workflows.shared` |
+
+## Graph definitions
+
+```json
+{
+  "inputs": {"company": {"type": "string"}, "question": {"type": "string"}},
+  "max_concurrency": 3,
+  "failure_policy": "fail_fast",
+  "capabilities": ["llm:invoke", "network:rag_service", "network:web_search"],
+  "nodes": [
+    {"id": "web", "activity": "tools.web_search", "input": {"query": "$input.company"}},
+    {"id": "kb",  "activity": "rag.query",        "input": {"question": "$input.question"}},
+    {"id": "summary", "activity": "llm.summarize", "depends_on": ["web"],
+     "input": {"text": "$steps.web.results.0.snippet"}},
+    {"id": "report", "activity": "llm.generate_report", "depends_on": ["kb", "summary"],
+     "input": {"topic": "$input.company", "analysis": "$steps.summary.summary",
+               "rag_answer": "$steps.kb.answer"}}
+  ],
+  "output": "report"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `nodes[].id` | Unique, `^[a-z][a-z0-9_-]{0,62}$` |
+| `nodes[].activity` / `version` | A registered activity (optionally pinned), **or** |
+| `nodes[].workflow` | `{"name", "version", "parent_close_policy": "terminate"\|"request_cancel", "execution_timeout_seconds"}`: an existing workflow version run as a child |
+| `nodes[].depends_on` | Explicit edges (≤ 20). No dependencies = a root |
+| `nodes[].join` | `all` (default) or `any` (≥ 2 dependencies). See [joins](#branches-skipping-and-joins) |
+| `nodes[].when` | A [declarative condition](#conditions); false → the node is skipped |
+| `nodes[].input` | Mapping: `$input.x`, `$steps.<node>.path`, JSON literals, or `{"$coalesce": [refs]}` |
+| `nodes[].compensation` | A registered compensation (Module 2.1); activity nodes only |
+| `max_concurrency` | 1–10 (default 4): nodes (activities or children) running at once |
+| `failure_policy` | `fail_fast` (default) or `finish_independent` |
+| `output` | The node whose output is the workflow output. Default: an object of every completed sink node's output, by node ID |
+| `capabilities` | Optional allowlist of permissions this workflow may use |
+
+Limits: 50 nodes per graph, 200 including every nested child, nesting depth 3, condition depth 5 with at most 20 comparisons.
+
+## Validation before submission
+
+`POST /workflows` and `POST /workflows/validate` compile the graph completely; nothing invalid reaches Temporal. When an execution starts, the API compiles it **again** (children are re-read), so a child that has since become invalid, or a capability policy that changed, stops the start with a 422 instead of failing at run time. Error codes:
+
+| Check | Codes |
+|---|---|
+| Structure | `duplicate_node_id`, `missing_dependency`, `self_dependency`, `duplicate_dependency`, `circular_dependency` (the cycle is named: `a -> c -> b -> a`), `invalid_join`, `unknown_output_node` |
+| Activities | `unknown_activity`, `unknown_activity_version`, `side_effects_disabled`, `compensation_only_activity`, `unknown_compensation`, `compensation_not_registered` |
+| Capabilities | `unknown_capability`, `capability_not_allowed` (server policy, `WORKFLOW_ALLOWED_CAPABILITIES`), `capability_not_declared`, `child_capability_escalation` |
+| Mappings | `invalid_reference`, `unknown_step`, `reference_not_upstream`, `reference_may_be_skipped`, `invalid_coalesce`, `invalid_path`, `incompatible_type`, `missing_input_field`, `unknown_input_field`, `invalid_literal`, `undeclared_inputs` |
+| Conditions | `invalid_condition`, `invalid_condition_reference`, `condition_type_mismatch` |
+| Children | `unknown_child_workflow`, `child_not_accessible`, `recursive_child_workflow`, `nesting_too_deep`, `invalid_child_workflow` |
+| Limits | Pydantic limits (422 `request_validation_failed`), `too_many_nodes_total` |
+
+**Reachability.** A plain reference must name a node that has *always* completed when the referencing node runs: an ancestor that cannot have been skipped, or one whose skip would skip this node too (a dependency under `join: all`). Anything else is `reference_may_be_skipped`. After a branch join, use `$coalesce`, which takes the first reference that has a value.
+
+## Scheduling algorithm
+
+```
+ PENDING ──deps terminal──▶ settle ──skip──▶ SKIPPED (condition_false | upstream_skipped | upstream_failed | aborted)
+                              │
+                              └──▶ READY ──slot free──▶ RUNNING ──▶ COMPLETED | FAILED | CANCELLED
+```
+
+`GraphWorkflow.run` loops:
+
+1. **Settle.** In topological order, every `PENDING` node whose dependencies are all terminal is either skipped or made `READY`. Its condition, if any, is evaluated here against the recorded outputs. Skips cascade in the same pass, because dependents come later in the order.
+2. **Launch.** `READY` nodes start in topological order while fewer than `max_concurrency` are `RUNNING`. Each runs as its own asyncio task: an activity with the options frozen in its snapshot (timeouts, retry policy, cancellation mode, task queue), or a child workflow.
+3. **Wait** (`workflow.wait_condition`) until at least one node finishes, record its outcome in completion order, and repeat.
+
+This is **completion-driven**: a node starts the moment its own dependencies finish, not when a whole "level" finishes. In `test_scheduling_is_completion_driven`, a node depending on a fast node starts while a slow, unrelated node is still running.
+
+**Determinism.** The loop reads only the snapshot, the execution input and recorded results. Completions are processed in the order Temporal delivers them (the same on replay), ties are broken by topological order, conditions and mappings are pure functions, and `started_seq` / `finished_seq` counters replace clock reads. The topological order itself is computed once, at compile time, with Kahn's algorithm (ties broken by definition order), and frozen in the snapshot.
+
+## Conditions
+
+A condition is JSON data, never code. There's no `eval`, no templates and no user-supplied code.
+
+```json
+{"any": [
+  {"ref": "$steps.kb.abstained", "op": "eq", "value": true},
+  {"ref": "$steps.kb.citations", "op": "empty"}
+]}
+```
+
+- **Combinators:** `all`, `any`, `not`.
+- **Comparisons:** `eq`, `ne`, `gt`, `gte`, `lt`, `lte` (numbers with numbers, strings with strings), `in` and `not_in` (a literal list), `contains` (substring or list element), `exists`, `empty`, `not_empty`.
+- **Missing values:** a reference with no value (a skipped node, a missing field, an index out of range) makes every comparison false, `exists` false and `empty` false. Type mismatches are false, and booleans never equal numbers.
+- **AI routing:** decisions that need a model, such as "is this complaint negative?", run in a registered activity (`llm.classify`). The condition reads its recorded output, so a replay always picks the same branch.
+
+## Branches, skipping and joins
+
+- `join: all` (default): run when every dependency completed. If any dependency was skipped, skip too (`upstream_skipped`). This is how a branch's whole subtree is skipped.
+- `join: any`: wait until every dependency has settled, then run if at least one completed; skip only if all were skipped. Use it to merge the branches of a condition, together with `$coalesce`:
+
+```json
+{"id": "answer", "activity": "llm.summarize", "depends_on": ["from_kb", "from_web"], "join": "any",
+ "input": {"text": {"$coalesce": ["$steps.from_kb.summary", "$steps.from_web.summary"]}}}
+```
+
+- A failed or cancelled dependency always skips its dependents (`upstream_failed`), whatever the join.
+
+## Failures, cancellation, retries and compensation
+
+- **Retries and timeouts** are Temporal's, per activity, from the registry policies frozen in the snapshot (Module 2.1). The scheduler never retries a node itself, and nothing retries on top of Temporal.
+- **`fail_fast`** (default): the first failure stops the graph. Running nodes are cancelled. Heartbeating nodes, and every node of a Saga graph, are awaited until they have really stopped; `test_fail_fast_cancels_running_and_skips_pending` checks the activity saw the cancellation. Pending nodes are skipped (`aborted`).
+- **`finish_independent`**: the failed node's dependents are skipped (`upstream_failed`), and branches that don't depend on it run to completion. The execution still fails at the end.
+- **Either policy:** the workflow fails with `NodeFailedError`, with the message of the first failed node. `details` holds `failed_nodes`, every node's state, `completed_outputs`, `original_error` (type and message) and, for Saga graphs, `compensation`.
+- **Compensation:** completed nodes with a compensation are undone in **reverse completion order**. A node that failed or was cancelled while it may have had an effect is compensated as `ambiguous`, as in Module 2.1. Compensations run one at a time, each with its own bounded retry policy.
+- **Workflow cancellation:** running nodes are cancelled and awaited, pending nodes skipped, compensations run, and the execution ends `CANCELED`.
+- **Input mapping failure:** if a node's mapping can't be resolved (for example an index past the end of a list), the node fails with `InputMappingError`. No activity is started, so there is nothing to compensate.
+- **Child failure:** a failed child fails its node with the child's own error type (for example `StepFailedError`). The child compensates its own steps.
+
+## Child workflows
+
+- A node may run any stored workflow version (steps or graph) as a Temporal-native child workflow. `workflow.version` is required: versions are immutable, so the child cannot change under the parent.
+- The child's **resolved snapshot is embedded** in the parent's snapshot when the execution starts. The child never reads the database, and a later version of the child changes nothing for running parents.
+- **Stable identity:** the child's workflow ID is `<parent workflow id>/<node id>`. Its activities' idempotency keys are therefore stable too (`<child id>/<activity id>`).
+- **Ownership:** a parent may reference only workflows with the same `owner`, or ones created with `"shared": true`. `owner` comes from the `X-Owner` header on `POST /workflows` (default `local`). This is an ownership check, **not authentication**: the API has none yet and accepts loopback clients only.
+- **Recursion:** a workflow name may appear only once in a chain (`parent -> child -> parent` is rejected at any version).
+- **Limits:** nesting depth 3, and 200 nodes including all children.
+- **Capabilities:** a child may not need a permission its parent may not use.
+- **Parent-close policy:** `terminate` (default) or `request_cancel`. `abandon` isn't offered, because an orphaned child would outlive its parent's compensation. The child also has an execution timeout (default 1800s, at most 7200s).
+- **Cancellation** of the parent is propagated with `WAIT_CANCELLATION_COMPLETED`: the parent waits for the child to finish cancelling (and compensating) before it compensates itself.
+
+## Worker pools and task routing
+
+| Pool | Task queue | Runs |
+|---|---|---|
+| `orchestration` | `TEMPORAL_TASK_QUEUE` | `ResearchWorkflow`, `DynamicWorkflow`, `GraphWorkflow`, the Module 1.1 activities |
+| `llm` | `TEMPORAL_LLM_TASK_QUEUE` | LLM and agent activities (`llm.*`, `agent.research`) |
+| `data` | `TEMPORAL_DATA_TASK_QUEUE` | `rag.query`, `tools.web_search`, `records.*`, `notify.*`, `report.validate`, simulated steps |
+
+- **Queues, not a broker:** routing uses only Temporal task queues.
+- **Pool assignment:** an activity's pool comes from its registry category (`CATEGORY_POOL`). A definition cannot choose a queue.
+- **Frozen at start:** the API resolves each activity's queue when it builds the snapshot and freezes it per node and step (compensations included). A running workflow never reads routing configuration, and changing it affects only executions started later.
+- **Default:** unset pool queues fall back to the main queue. Then nothing is frozen (`task_queue: null`), and sequential snapshots are byte-for-byte what Module 2.1 produced.
+
+```bash
+# One process, every pool (the default, unchanged from Module 2.1)
+python -m app.temporal.worker
+# Separate pools, as separate processes
+export TEMPORAL_LLM_TASK_QUEUE=llm-task-queue TEMPORAL_DATA_TASK_QUEUE=data-task-queue
+python -m app.temporal.worker --pools orchestration
+python -m app.temporal.worker --pools llm
+python -m app.temporal.worker --pools data
+# Or all three at once
+scripts/run_worker_pools.sh
+# Docker: PostgreSQL plus the three pools (Temporal stays on the host)
+docker compose --profile workers up -d --build
+```
+
+Start the API with the **same** queue variables: the API freezes them into snapshots, and the workers poll them. Pools that share a queue in one process share one Temporal `Worker`.
+
+> **Switching an existing deployment to separate pools:** executions started earlier froze no queue, so their activities still run on the main queue. Keep an `all` worker (or `--pools orchestration,llm,data`) on the main queue until they finish.
+
+## API
+
+| Method and path | Purpose |
+|---|---|
+| `POST /workflows` | Create a version (steps or graph). Header `X-Owner`; body `shared` |
+| `POST /workflows/validate` | Validate without storing: 200 `{valid, kind, plan}` or 422 with issues. `plan` has the topological `order`, `levels` (nodes that may run together), `max_concurrency`, `capabilities`, `total_nodes` |
+| `GET /workflows/{id}` | Now includes `owner` and `shared` |
+| `POST /workflows/{id}/execute` | Unchanged; graph executions start `GraphWorkflow` |
+| `GET /executions/{id}` | Adds `kind` (`steps` or `graph`) |
+| `GET /executions/{id}/result` | For graphs, `result.nodes` holds every node's state, `result.steps` lists completed nodes in completion order, and `result.output` is the output node's output (or the sinks') |
+| `GET /executions/{id}/nodes` | Node states: `status`, `depends_on`, `condition_result`, `skip_reason`, `child_workflow_id`, `task_queue`, `error`, `started_seq`, `finished_seq`; plus `dependencies` and `compensation`. `source` says where they came from: `query` (running, live `graph` query), `result`, `failure`, or `unavailable` (no worker to answer). 409 for steps executions |
+| `GET /activities` | Adds `pool` |
+
+Temporal stays authoritative: no status is stored in PostgreSQL. `GraphWorkflow` does no database writes or network calls; every side effect is an activity.
+
+```bash
+jq '{name, definition}' examples/parallel_company_research.json \
+  | curl -s -X POST localhost:8000/workflows -H 'content-type: application/json' -d @-
+jq '{definition}' examples/parallel_company_research.json \
+  | curl -s -X POST localhost:8000/workflows/validate -H 'content-type: application/json' -d @- | jq .plan
+jq '{input: .example_input}' examples/parallel_company_research.json \
+  | curl -s -X POST localhost:8000/workflows/$WID/execute -H 'content-type: application/json' -d @-
+curl -s localhost:8000/executions/$EID/nodes | jq '.nodes[] | {node_id, status, skip_reason}'
+```
+
+## Examples
+
+| File | Shows |
+|---|---|
+| `examples/parallel_company_research.json` | Fan-out of web search, knowledge base and research agent (concurrency 3), completion-driven `web_summary`, fan-in to `llm.generate_report`, then `report.validate` |
+| `examples/conditional_rag_fallback.json` | The knowledge base answers first; if it abstains or cites nothing, the web branch runs instead. A `join: any` node merges the branches with `$coalesce` |
+| `examples/nested_financial_research.json` | A sequential workflow (`company-financials`) reused twice, in parallel, as pinned child workflows; a comparison node fans in on both. Create the child first and use the version it returns |
+
+Each example compiles in the test suite and runs end to end through the API (`tests/test_api_graph.py`). For the RAG fallback test, a stub knowledge base abstains so that the fallback branch is taken.
+
+## Compatibility with in-flight executions
+
+- **New workflow type:** graph definitions run on a **new** workflow type, so no existing history is affected by the scheduler.
+- **Step snapshots unchanged:** sequential definitions build the same snapshots as before (`task_queue` is `null` unless pools are configured).
+- **DynamicWorkflow changes,** each guarded so that recorded histories replay unchanged:
+  - `task_queue` is passed only when a snapshot has one. Older snapshots don't.
+  - The compensation activity ID changed from `compensate-<id>` to `compensate:<id>` (Module 2.1 audit fix), behind `workflow.patched("compensation-activity-id-colon")`.
+  - A waited-on step that completes after a cancel request now cancels the execution, behind `workflow.patched("cancel-after-step-completion")`.
+- **Proof:** `tests/test_replay_compat.py` replays histories recorded with the **Module 2.1 code**: a completed Saga, a compensated failure (old `compensate-` IDs) and a cancelled Saga. It also still replays the 1.2 and 1.3 histories. Removing the compensation-ID guard makes the compensated and cancelled 2.1 replays fail, which was checked during development. None of the recorded histories contains the rarer "completed after cancel" race, so that guard is covered by reasoning (the old branch is kept verbatim) rather than by a recorded fixture.
+- **Deploy order:** migrate (`alembic upgrade head`), deploy **workers** first (they must know `GraphWorkflow`), then the API. An older worker polling the same queue cannot run graph executions: their workflow tasks would fail with an unknown workflow type until a new worker picks them up. Don't mix worker versions on one queue.
+
+## Running Module 2.2
+
+```bash
+docker compose up -d --wait            # PostgreSQL
+alembic upgrade head                   # adds workflows.owner and workflows.shared
+temporal server start-dev --db-filename temporal-dev.db
+python -m app.temporal.worker          # or scripts/run_worker_pools.sh
+uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+```
+
+| Variable | Read by | Default | Notes |
+|---|---|---|---|
+| `TEMPORAL_LLM_TASK_QUEUE` | API and worker | main queue | `[A-Za-z0-9._-]`, max 100 |
+| `TEMPORAL_DATA_TASK_QUEUE` | API and worker | main queue | same |
+| `WORKFLOW_ALLOWED_CAPABILITIES` | API | all | Comma list, e.g. `llm:invoke,network:web_search` |
+
+## Tests (Module 2.2)
+
+```bash
+pytest -q                                              # everything: 494 tests, ~95s
+pytest -q tests/test_graph_validation.py               # unit, no services
+pytest -q tests/test_graph_workflow.py tests/test_graph_crash_recovery.py   # Temporal (+ PostgreSQL)
+pytest -q tests/test_api_graph.py tests/test_replay_compat.py
+```
+
+| File | Covers |
+|---|---|
+| `test_graph_validation.py` | Steps vs graph parsing, schema limits (nodes, dependencies, concurrency), duplicate IDs, missing/self dependencies, **cycle detection** with the cycle named, deterministic topological order, join rules, unknown/compensation-only activities, **capabilities** (declared, server policy, unknown, escalation), mapping types, **upstream-only and may-be-skipped references**, `$coalesce`, conditions (grammar, operators, types, references, bounds, **evaluation semantics** incl. missing values and bool ≠ int), **child workflows** (embedding, unknown, ownership, sharing, **recursion**, **nesting depth**, invalid child), **routing** (frozen only when split, compensations, bad queue names), plan levels, snapshot round trip |
+| `test_graph_workflow.py` | **Parallel execution within the concurrency limit**, **fan-out/fan-in**, **completion-driven scheduling**, **conditional branches** both ways with **skip propagation** and a **branch join** via `$coalesce`, join `any` with every branch skipped, **fail-fast** (running node really cancelled, pending skipped), **finish-independent**, **Temporal retries**, mapping failure, **parallel compensation** in reverse completion order, **cancellation** with compensation, **child workflows** (parallel, stable IDs, result propagation, failure propagation), **task-queue routing** across three separate pool workers, **history replay** of a parallel branching run |
+| `test_graph_crash_recovery.py` | **Worker crash during parallel execution**: SIGKILL a worker subprocess while two batch nodes run in parallel; a new worker resumes each from its own recorded progress, the fan-in runs once, and the full history replays |
+| `test_api_graph.py` | The three examples through the API, the RAG fallback branch with a stub, **live node states** via the query, `/workflows/validate`, rejection before submission, **ownership and sharing**, invalid `X-Owner`, **sequential backward compatibility** (`/nodes` → 409), `pool` in `/activities` |
+| `test_replay_compat.py` | 1.2, 1.3 **and 2.1** recorded histories replay with the current `DynamicWorkflow` |
+
+Every test uses mock providers. Database tests use `workflow_engine_test`, and Temporal tests use an ephemeral dev server on a random port.
+
+## Limitations (Module 2.2)
+
+- **Ownership is not authentication.** `X-Owner` is trusted as sent, and workflow listing and reading are not filtered by owner. It only governs which workflows a graph may embed.
+- **No dynamic fan-out:** the number of nodes is fixed by the definition (no "map over a list" node). Node outputs are held in workflow memory and returned in the result, so they must stay small (Module 1.3's payload rules); large artifacts belong in storage, passed by reference.
+- **Concurrency limits are per execution:** There's no global rate limit per provider across executions; Temporal task-queue rate limits or worker `max_concurrent_activities` would be the place for that.
+- **Joins:** `finish_independent` skips any node with a failed dependency, even under `join: any` (a partially failed merge doesn't run).
+- **Parent-close policy** `abandon` isn't supported, by design.
+- **Docker:** the worker image and `docker compose --profile workers` configuration were validated with `docker compose config` but not built during development. Temporal itself is not containerised; it runs via the CLI on the host.
+- Human approval steps, a visual workflow builder and production deployment are out of scope for this module.

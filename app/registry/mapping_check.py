@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import types
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union
 
@@ -147,7 +148,7 @@ def check_mapping(
     *,
     target_model: type[BaseModel],
     input_shape: Shape | None,
-    prior_outputs: dict[str, type[BaseModel]],
+    prior_outputs: Mapping[str, type[BaseModel] | Shape],
     later_steps: set[str],
 ) -> list[MappingIssue]:
     issues: list[MappingIssue] = []
@@ -214,7 +215,7 @@ class _RefError(ValueError):
 def _reference_shape(
     ref: Reference,
     input_shape: Shape | None,
-    prior_outputs: dict[str, type[BaseModel]],
+    prior_outputs: Mapping[str, type[BaseModel] | Shape],
     later_steps: set[str],
 ) -> Shape:
     if ref.root == "input":
@@ -235,7 +236,8 @@ def _reference_shape(
         model = prior_outputs.get(ref.step_id)
         if model is None:
             raise _RefError("unknown_step", f"{ref}: no step '{ref.step_id}'")
-        shape = Shape("object", model=model)
+        # Module 2.2: a child workflow node's output is a free-form object.
+        shape = model if isinstance(model, Shape) else Shape("object", model=model)
     for depth, segment in enumerate(ref.path):
         where = ".".join(str(p) for p in ref.path[:depth]) or str(ref).split(".")[0]
         try:
@@ -243,3 +245,16 @@ def _reference_shape(
         except ValueError as err:
             raise _RefError("invalid_path", f"{ref}: {err}") from None
     return shape
+
+
+def reference_shape(
+    ref: Reference,
+    *,
+    input_shape: Shape | None,
+    prior_outputs: Mapping[str, type[BaseModel] | Shape],
+) -> tuple[Shape | None, str | None]:
+    """(shape, None) for a resolvable reference, else (None, problem)."""
+    try:
+        return _reference_shape(ref, input_shape, prior_outputs, set()), None
+    except _RefError as err:
+        return None, str(err)

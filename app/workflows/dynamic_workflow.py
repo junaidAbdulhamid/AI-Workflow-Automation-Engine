@@ -107,6 +107,9 @@ def _activity_options(spec: StepSnapshot | CompensationSnapshot) -> dict[str, An
         ),
         "retry_policy": _retry_policy(spec),
     }
+    if spec.task_queue:
+        # Module 2.2 routing: frozen in the snapshot, never looked up here.
+        options["task_queue"] = spec.task_queue
     if spec.schedule_to_close_seconds:
         options["schedule_to_close_timeout"] = timedelta(
             seconds=spec.schedule_to_close_seconds
@@ -169,6 +172,44 @@ def _had_no_effect(err: ActivityError, step: StepSnapshot) -> bool:
         if isinstance(link, ApplicationError):
             return link.type in (step.no_effect_error_types or ())
     return False
+
+
+COMPENSATION_ID_PATCH = "compensation-activity-id-colon"
+# A step awaited with WAIT_CANCELLATION_COMPLETED can *complete* after the
+# workflow was asked to cancel (it never saw the request, or finished first).
+# The SDK then returns its result and the cancellation is gone. Since this
+# patch the workflow notices, records the step as completed, compensates and
+# ends CANCELED. Histories recorded before it continued to the next step.
+CANCEL_AFTER_COMPLETION_PATCH = "cancel-after-step-completion"
+
+
+class _CompletedDespiteCancel(Exception):
+    def __init__(self, result: dict[str, Any]):
+        super().__init__("step completed after cancellation was requested")
+        self.result = result
+
+
+async def _execute_step(step: StepSnapshot, step_input: dict[str, Any]) -> Any:
+    call = workflow.execute_activity(
+        step.activity_type,
+        step_input,
+        result_type=dict,
+        activity_id=step.id,
+        **_activity_options(step),
+    )
+    if step.cancellation != CANCEL_WAIT:
+        return await call
+    task = asyncio.ensure_future(call)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Workflow cancellation: forward it and wait for the activity's
+        # final outcome. A cancelled activity raises ActivityError here.
+        task.cancel()
+        result = await task
+        if workflow.patched(CANCEL_AFTER_COMPLETION_PATCH):
+            raise _CompletedDespiteCancel(result) from None
+        return result
 
 
 @dataclass
@@ -237,13 +278,18 @@ class DynamicWorkflow:
                         ) from None
                     raise failure from None
             try:
-                payload = await workflow.execute_activity(
-                    step.activity_type,
-                    step_input,
-                    result_type=dict,
-                    activity_id=step.id,
-                    **_activity_options(step),
+                payload = await _execute_step(step, step_input)
+            except _CompletedDespiteCancel as done:
+                outputs[step.id] = done.result
+                results.append(
+                    StepResult(
+                        step_id=step.id, activity=step.activity, output=done.result
+                    )
                 )
+                if step.compensation is not None:
+                    undo.append(_Undo(step, "completed"))
+                await self._on_cancel(input.execution_id, step, saga, undo, ran=True)
+                raise asyncio.CancelledError() from None
             except ActivityError as err:
                 if is_cancelled_exception(err) and (
                     saga or step.cancellation == CANCEL_WAIT
@@ -291,11 +337,18 @@ class DynamicWorkflow:
         )
 
     async def _on_cancel(
-        self, execution_id: str, step: StepSnapshot, saga: bool, undo: list[_Undo]
+        self,
+        execution_id: str,
+        step: StepSnapshot,
+        saga: bool,
+        undo: list[_Undo],
+        *,
+        ran: bool = False,
     ) -> None:
+        """Compensate after cancellation; ``ran`` = the step already completed."""
         if not saga:
             return
-        if step.compensation is not None:
+        if step.compensation is not None and not ran:
             undo.append(_Undo(step, "ambiguous"))
         workflow.logger.info(
             "DynamicWorkflow %s cancelled at step %s; compensating",
@@ -330,52 +383,67 @@ class DynamicWorkflow:
         )
 
     async def _compensate(self, undo: list[_Undo]) -> dict[str, Any]:
-        """Run registered compensations in reverse completion order."""
-        entries: list[dict[str, Any]] = []
-        for item in reversed(undo):
-            step = item.step
-            comp = step.compensation
-            assert comp is not None
-            request = {
-                "forward_step_id": step.id,
-                "forward_activity": step.activity,
-                "forward_activity_type": step.activity_type,
-                "forward_outcome": item.outcome,
-            }
-            entry: dict[str, Any] = {
-                "step_id": step.id,
-                "activity": comp.activity,
-                "forward_outcome": item.outcome,
-            }
-            try:
-                result = await workflow.execute_activity(
-                    comp.activity_type,
-                    request,
-                    result_type=dict,
-                    activity_id=f"compensate-{step.id}",
-                    **_activity_options(comp),
-                )
-                entry.update(status=STEP_COMPENSATED, result=result)
-            except ActivityError as err:
-                entry.update(
-                    status=STEP_COMPENSATION_FAILED,
-                    error={
-                        "type": _error_type(err),
-                        "message": _root_cause_message(err),
-                    },
-                )
-                workflow.logger.error(
-                    "Compensation of step %s failed: %s", step.id, entry["error"]
-                )
-            entries.append(entry)
+        return await run_compensations(undo)
 
-        succeeded = sum(1 for e in entries if e["status"] == STEP_COMPENSATED)
-        if not entries:
-            status = NOTHING_TO_COMPENSATE
-        elif succeeded == len(entries):
-            status = COMPENSATED
-        elif succeeded == 0:
-            status = COMPENSATION_FAILED
-        else:
-            status = PARTIALLY_COMPENSATED
-        return {"status": status, "steps": entries}
+
+async def run_compensations(undo: list[_Undo]) -> dict[str, Any]:
+    """Run registered compensations in reverse completion order.
+
+    Shared by DynamicWorkflow and GraphWorkflow (Module 2.2). One at a time,
+    each with its own bounded retry policy; a failed one does not stop the
+    others.
+    """
+    entries: list[dict[str, Any]] = []
+    # Step IDs cannot contain ':', so "compensate:<id>" never equals a
+    # step's own activity ID (the old "compensate-<id>" could: a step
+    # named "compensate-save" shared an operation key with the
+    # compensation of "save"). Executions that already scheduled a
+    # compensation under the old ID keep it on replay.
+    prefix = "compensate:" if workflow.patched(COMPENSATION_ID_PATCH) else "compensate-"
+    for item in reversed(undo):
+        step = item.step
+        comp = step.compensation
+        assert comp is not None
+        request = {
+            "forward_step_id": step.id,
+            "forward_activity": step.activity,
+            "forward_activity_type": step.activity_type,
+            "forward_outcome": item.outcome,
+        }
+        entry: dict[str, Any] = {
+            "step_id": step.id,
+            "activity": comp.activity,
+            "forward_outcome": item.outcome,
+        }
+        try:
+            result = await workflow.execute_activity(
+                comp.activity_type,
+                request,
+                result_type=dict,
+                activity_id=f"{prefix}{step.id}",
+                **_activity_options(comp),
+            )
+            entry.update(status=STEP_COMPENSATED, result=result)
+        except ActivityError as err:
+            entry.update(
+                status=STEP_COMPENSATION_FAILED,
+                error={
+                    "type": _error_type(err),
+                    "message": _root_cause_message(err),
+                },
+            )
+            workflow.logger.error(
+                "Compensation of step %s failed: %s", step.id, entry["error"]
+            )
+        entries.append(entry)
+
+    succeeded = sum(1 for e in entries if e["status"] == STEP_COMPENSATED)
+    if not entries:
+        status = NOTHING_TO_COMPENSATE
+    elif succeeded == len(entries):
+        status = COMPENSATED
+    elif succeeded == 0:
+        status = COMPENSATION_FAILED
+    else:
+        status = PARTIALLY_COMPENSATED
+    return {"status": status, "steps": entries}

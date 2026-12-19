@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -65,6 +67,15 @@ class WorkflowRecord(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     definition: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    # Module 2.2: who may reference this version as a child workflow (the
+    # owner, or anyone if shared). Set from the X-Owner header; not real
+    # authentication (the API has none yet).
+    owner: Mapped[str] = mapped_column(
+        String(100), nullable=False, server_default=text("'local'"), index=True
+    )
+    shared: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
 
 class ExecutionRecord(TimestampMixin, Base):

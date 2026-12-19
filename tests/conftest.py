@@ -23,6 +23,7 @@ from app.api.main import create_app
 from app.registry.activities import worker_activities
 from app.settings import AppSettings
 from app.workflows.dynamic_workflow import DynamicWorkflow
+from app.workflows.graph_workflow import GraphWorkflow
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEST_DATABASE_URL = os.getenv(
@@ -121,11 +122,11 @@ async def local_env():
 
 @pytest_asyncio.fixture(scope="session")
 async def dynamic_worker(local_env: WorkflowEnvironment) -> AsyncIterator[Worker]:
-    """Worker serving DynamicWorkflow with the real registered activities."""
+    """Worker serving DynamicWorkflow and GraphWorkflow with real activities."""
     async with Worker(
         local_env.client,
         task_queue=API_TASK_QUEUE,
-        workflows=[DynamicWorkflow],
+        workflows=[DynamicWorkflow, GraphWorkflow],
         activities=worker_activities(),
     ) as worker:
         yield worker

@@ -20,6 +20,12 @@ Write order and failure handling
    otherwise the start is retried (safe, see 2).
 
 Status is never stored: it always comes from Temporal (``describe``).
+
+Module 2.2: graph definitions are compiled (children included) into a
+``GraphSnapshot`` and started as ``GraphWorkflow``; step definitions keep
+starting ``DynamicWorkflow`` exactly as before. Node states come from
+Temporal too: the ``graph`` query while running, the result or failure
+details once closed.
 """
 
 from __future__ import annotations
@@ -60,9 +66,13 @@ from app.registry.definitions import (
     build_snapshot,
     describe_input_schema,
     validate_execution_input,
+    validate_payload,
 )
+from app.registry.graph import GraphDefinition, graph_input_model, parse_definition
+from app.registry.routing import TaskRoutes
 from app.services import workflow_service
 from app.services.errors import (
+    ConflictError,
     DefinitionInvalidError,
     IdempotencyConflictError,
     InputInvalidError,
@@ -76,6 +86,13 @@ from app.workflows.dynamic_types import (
     DynamicWorkflowResult,
 )
 from app.workflows.dynamic_workflow import DynamicWorkflow
+from app.workflows.graph_types import (
+    GraphSnapshot,
+    GraphWorkflowInput,
+    GraphWorkflowResult,
+    is_graph_snapshot,
+)
+from app.workflows.graph_workflow import GraphWorkflow
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +181,7 @@ class ExecutionView:
 @dataclass
 class ExecutionOutcome:
     view: ExecutionView
-    result: DynamicWorkflowResult | None = None
+    result: DynamicWorkflowResult | GraphWorkflowResult | None = None
     error: dict[str, Any] | None = None
 
     @property
@@ -180,10 +197,14 @@ class ExecutionService:
         *,
         task_queue: str,
         rpc_timeout_seconds: float,
+        routes: TaskRoutes | None = None,
+        allowed_capabilities: frozenset[str] | None = None,
     ):
         self._session = session
         self._client = client
         self._task_queue = task_queue
+        self._routes = routes
+        self._allowed_capabilities = allowed_capabilities
         self._rpc_timeout_seconds = rpc_timeout_seconds
         self._rpc_timeout = timedelta(seconds=rpc_timeout_seconds)
 
@@ -197,36 +218,16 @@ class ExecutionService:
     ) -> tuple[ExecutionView, bool]:
         """Record and start an execution. Returns (view, replayed)."""
         workflow = await workflow_service.get_workflow(self._session, workflow_id)
-        try:
-            snapshot = build_snapshot(
-                workflow_id=str(workflow.id),
-                name=workflow.name,
-                version=workflow.version,
-                definition=WorkflowDefinition.model_validate(workflow.definition),
+        parsed = parse_definition(workflow.definition)
+        snapshot: DefinitionSnapshot | GraphSnapshot
+        if isinstance(parsed, GraphDefinition):
+            snapshot, normalised_input = await self._prepare_graph(
+                workflow, parsed, raw_input
             )
-        except DefinitionValidationError as err:
-            # E.g. an activity was removed from the registry after creation.
-            raise DefinitionInvalidError(
-                "Stored workflow definition is no longer valid",
-                [
-                    {"loc": i.loc, "code": i.code, "message": i.message}
-                    for i in err.issues
-                ],
-            ) from None
-
-        definition = WorkflowDefinition.model_validate(workflow.definition)
-        first = get_activity(
-            snapshot.steps[0].activity, snapshot.steps[0].activity_version
-        )
-        assert first is not None  # build_snapshot resolved it
-        try:
-            normalised_input = validate_execution_input(definition, first, raw_input)
-        except InputValidationError as err:
-            raise InputInvalidError(
-                err.message
-                or f"Input does not match {describe_input_schema(definition, first)}",
-                err.errors,
-            ) from None
+        else:
+            snapshot, normalised_input = self._prepare_steps(
+                workflow, parsed, raw_input
+            )
 
         fingerprint = request_fingerprint(workflow.id, normalised_input)
         execution_id = derive_execution_id(workflow.id, idempotency_key)
@@ -267,13 +268,81 @@ class ExecutionService:
             )
         return await self._view(record, may_start=False), replayed
 
+    def _prepare_steps(
+        self, workflow, definition: WorkflowDefinition, raw_input: Any
+    ) -> tuple[DefinitionSnapshot, dict[str, Any]]:
+        try:
+            snapshot = build_snapshot(
+                workflow_id=str(workflow.id),
+                name=workflow.name,
+                version=workflow.version,
+                definition=definition,
+                routes=self._routes,
+            )
+        except DefinitionValidationError as err:
+            # E.g. an activity was removed from the registry after creation.
+            raise DefinitionInvalidError(
+                "Stored workflow definition is no longer valid",
+                [
+                    {"loc": i.loc, "code": i.code, "message": i.message}
+                    for i in err.issues
+                ],
+            ) from None
+        first = get_activity(
+            snapshot.steps[0].activity, snapshot.steps[0].activity_version
+        )
+        assert first is not None  # build_snapshot resolved it
+        try:
+            normalised = validate_execution_input(definition, first, raw_input)
+        except InputValidationError as err:
+            raise InputInvalidError(
+                err.message
+                or f"Input does not match {describe_input_schema(definition, first)}",
+                err.errors,
+            ) from None
+        return snapshot, normalised
+
+    async def _prepare_graph(
+        self, workflow, definition: GraphDefinition, raw_input: Any
+    ) -> tuple[GraphSnapshot, dict[str, Any]]:
+        """Compile the graph (children re-read and re-checked) and its input."""
+        try:
+            snapshot = await workflow_service.compile_graph_definition(
+                self._session,
+                definition,
+                workflow_id=str(workflow.id),
+                name=workflow.name,
+                version=workflow.version,
+                owner=workflow.owner,
+                routes=self._routes,
+                allowed_capabilities=self._allowed_capabilities,
+            )
+        except DefinitionInvalidError as err:
+            raise DefinitionInvalidError(
+                "Stored workflow definition is no longer valid", err.details
+            ) from None
+        try:
+            normalised = validate_payload(graph_input_model(definition), raw_input)
+        except InputValidationError as err:
+            raise InputInvalidError(
+                err.message
+                or (
+                    "Input does not match the workflow's declared inputs"
+                    if definition.inputs
+                    else "Input does not match an empty object (this workflow "
+                    "declares no inputs)"
+                ),
+                err.errors,
+            ) from None
+        return snapshot, normalised
+
     async def _insert(
         self,
         *,
         execution_id: uuid.UUID,
         workflow_id: uuid.UUID,
         workflow_version: int,
-        snapshot: DefinitionSnapshot,
+        snapshot: DefinitionSnapshot | GraphSnapshot,
         normalised_input: dict[str, Any],
         idempotency_key: str | None,
         fingerprint: str,
@@ -304,15 +373,24 @@ class ExecutionService:
 
     async def _ensure_started(self, record: ExecutionRecord) -> None:
         """Start (or attach to) the Temporal workflow; update start_state."""
-        snapshot = DefinitionSnapshot.from_dict(record.definition_snapshot)
+        if is_graph_snapshot(record.definition_snapshot):
+            run: Any = GraphWorkflow.run
+            arg: Any = GraphWorkflowInput(
+                execution_id=str(record.id),
+                definition=GraphSnapshot.from_dict(record.definition_snapshot),
+                input=record.input,
+            )
+        else:
+            run = DynamicWorkflow.run
+            arg = DynamicWorkflowInput(
+                execution_id=str(record.id),
+                definition=DefinitionSnapshot.from_dict(record.definition_snapshot),
+                input=record.input,
+            )
         try:
             handle = await self._client.start_workflow(
-                DynamicWorkflow.run,
-                DynamicWorkflowInput(
-                    execution_id=str(record.id),
-                    definition=snapshot,
-                    input=record.input,
-                ),
+                run,
+                arg,
                 id=record.temporal_workflow_id,
                 task_queue=self._task_queue,
                 id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
@@ -478,7 +556,12 @@ class ExecutionService:
             )
 
         handle = self._client.get_workflow_handle(
-            record.temporal_workflow_id, result_type=DynamicWorkflowResult
+            record.temporal_workflow_id,
+            result_type=(
+                GraphWorkflowResult
+                if is_graph_snapshot(record.definition_snapshot)
+                else DynamicWorkflowResult
+            ),
         )
         try:
             # The workflow is closed, so this returns promptly; the timeout
@@ -497,6 +580,63 @@ class ExecutionService:
                 ) from err
             raise
         return ExecutionOutcome(view, result=result)
+
+    # ------------------------------------------------------------------ nodes
+
+    async def get_nodes(self, execution_id: uuid.UUID) -> dict[str, Any]:
+        """Node-level state of a graph execution, as Temporal reports it.
+
+        Running: the workflow's ``graph`` query (needs a worker). Closed: the
+        result or the failure details, which carry every node's state, with
+        the query as a fallback (a cancelled run has no failure details).
+        """
+        record = await self._get_record(execution_id)
+        if not is_graph_snapshot(record.definition_snapshot):
+            raise ConflictError(
+                "Execution runs a sequential (steps) definition; node states "
+                "exist only for graph definitions. Use /result for steps.",
+                {"execution_id": str(record.id)},
+            )
+        outcome = await self.get_result(execution_id)
+        nodes: list[dict[str, Any]] | None = None
+        compensation: Any = None
+        source = "query"
+        if isinstance(outcome.result, GraphWorkflowResult):
+            nodes = [asdict(n) for n in outcome.result.nodes]
+            source = "result"
+        elif outcome.error and isinstance(outcome.error.get("details"), dict):
+            details = outcome.error["details"]
+            if "nodes" in details:
+                nodes = details["nodes"]
+                compensation = details.get("compensation")
+                source = "failure"
+        if nodes is None and outcome.view.status not in (
+            STATUS_PENDING_START,
+            STATUS_START_FAILED,
+            STATUS_NOT_FOUND,
+        ):
+            handle = self._client.get_workflow_handle(record.temporal_workflow_id)
+            try:
+                state = await asyncio.wait_for(
+                    handle.query(GraphWorkflow.graph, rpc_timeout=self._rpc_timeout),
+                    timeout=self._rpc_timeout_seconds,
+                )
+                nodes, compensation = state["nodes"], state["compensation"]
+            except Exception as err:  # noqa: BLE001
+                logger.info("Node query for %s failed: %s", record.id, err)
+                source = "unavailable"
+        if nodes is None:
+            source = "unavailable" if source == "query" else source
+        snapshot_nodes = {
+            n["id"]: n for n in record.definition_snapshot.get("nodes", [])
+        }
+        return {
+            "view": outcome.view,
+            "source": source,
+            "nodes": nodes,
+            "compensation": compensation,
+            "dependencies": {k: v["depends_on"] for k, v in snapshot_nodes.items()},
+        }
 
     # ---------------------------------------------------------- reconciliation
 

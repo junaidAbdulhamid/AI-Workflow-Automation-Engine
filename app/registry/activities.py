@@ -120,6 +120,7 @@ from app.registry.policies import (
     TimeoutPolicySpec,
     policy_problems,
 )
+from app.registry.routing import CATEGORY_POOL, Pool
 from app.tools.registry import PERM_LLM, PERM_RAG, PERM_SEARCH
 from app.workflows.dynamic_types import NON_RETRYABLE_ACTIVITY_ERRORS
 
@@ -228,6 +229,11 @@ class RegisteredActivity:
     @property
     def retry_backoff_coefficient(self) -> float:
         return self.retry.backoff_coefficient
+
+    @property
+    def pool(self) -> Pool:
+        """Worker pool that runs this activity (Module 2.2 routing)."""
+        return CATEGORY_POOL[self.category]
 
 
 def side_effects_allowed(act: RegisteredActivity) -> bool:
@@ -509,6 +515,8 @@ def registry_problems(activities: tuple[RegisteredActivity, ...]) -> list[str]:
                 problems.append(f"{where}: compensation {comp} is not registered")
         if a.role == "compensation" and a.compensations:
             problems.append(f"{where}: a compensation cannot itself be compensated")
+        if a.category not in CATEGORY_POOL:
+            problems.append(f"{where}: category {a.category!r} has no worker pool")
         if a.side_effects in ("write_internal", "write_external") and (
             a.idempotency not in ("ledger", "provider_key")
         ):
@@ -543,9 +551,14 @@ def get_activity(name: str, version: int | None = None) -> RegisteredActivity | 
     return ACTIVITY_VERSIONS.get((name, version))
 
 
-def worker_activities() -> list[Callable]:
-    """Activity functions the worker must register to serve DynamicWorkflow."""
-    return [a.function for a in _ACTIVITIES]
+def worker_activities(pool: str | None = None) -> list[Callable]:
+    """Activity functions a worker registers (all, or one pool's)."""
+    return [a.function for a in _ACTIVITIES if pool is None or a.pool == pool]
+
+
+def all_permissions() -> frozenset[str]:
+    """Every capability some registered activity requires."""
+    return frozenset(p for a in _ACTIVITIES for p in a.permissions)
 
 
 def runtime_config_problems() -> list[str]:

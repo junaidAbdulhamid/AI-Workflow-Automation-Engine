@@ -1,0 +1,9 @@
+.venv/
+.git/
+.env
+**/__pycache__/
+*.db
+tests/
+migrations/
+examples/
+scripts/

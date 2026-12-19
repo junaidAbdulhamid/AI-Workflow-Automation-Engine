@@ -52,7 +52,7 @@ async def checkpoints(engine, key: str) -> int:
             await conn.execute(
                 select(func.count())
                 .select_from(ActivityCheckpoint)
-                .where(ActivityCheckpoint.operation_key == key)
+                .where(ActivityCheckpoint.operation_key.startswith(key + "#"))
             )
         ).scalar_one()
 
