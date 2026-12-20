@@ -42,6 +42,11 @@ class AppSettings(BaseSettings):
 
     # The API has no authentication yet: only loopback clients are accepted.
     allow_non_local_clients: bool = False
+    execution_control_development: bool = False
+    budget_input_micros_per_1k_tokens: int = Field(default=10_000, ge=0)
+    budget_output_micros_per_1k_tokens: int = Field(default=40_000, ge=0)
+    budget_external_tool_micros: int = Field(default=10_000, ge=0)
+    execution_control_tokens: dict[str, str] = Field(default_factory=dict, repr=False)
 
     @property
     def temporal(self) -> TemporalSettings:

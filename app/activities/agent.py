@@ -16,6 +16,7 @@ from __future__ import annotations
 from temporalio import activity
 
 from app.activities.ai_schemas import ResearchAgentInput, ResearchAgentOutput
+from app.activities.budget import charge_tool, current_budget
 from app.activities.common import (
     dump_step_output,
     parse_step_input,
@@ -45,12 +46,23 @@ def _build_agent(
     if data.use_rag:
         deps.rag = factory.build_rag_client()
         allowed.add("rag_query")
+    budget = current_budget.get()
+
+    async def charge_iteration() -> None:
+        assert budget is not None
+        await budget.reserve(agent_iterations=1)
+
+    async def charge_agent_tool(name: str) -> None:
+        provider = {"web_search": deps.search, "rag_query": deps.rag}.get(name)
+        await charge_tool(provider is not None and provider.name != "mock")
+
     return ResearchAgent(
         factory.build_llm_provider(),
         ToolExecutor(
             deps,
             allowed=frozenset(allowed),
             max_calls=settings.agent_max_tool_calls,
+            before_call=charge_agent_tool if budget is not None else None,
         ),
         AgentLimits(
             max_refinements=settings.agent_max_refinements,
@@ -61,6 +73,7 @@ def _build_agent(
         # The periodic heartbeats re-send the current node name, so the
         # recorded details always say where the attempt was.
         on_progress=heartbeater.update,
+        before_iteration=charge_iteration if budget is not None else None,
         model=settings.llm_model,
     )
 

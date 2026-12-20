@@ -37,7 +37,7 @@ Module 2.1 adds:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from typing import Any
 
@@ -52,6 +52,8 @@ from temporalio.exceptions import (
 from temporalio.exceptions import TimeoutError as TemporalTimeoutError
 
 with workflow.unsafe.imports_passed_through():
+    from app.workflows.control_types import BUDGET_PAYLOAD_KEY
+    from app.workflows.deadline import run_with_lifetime
     from app.workflows.dynamic_types import (
         CANCEL_WAIT,
         COMPENSATED,
@@ -189,7 +191,11 @@ class _CompletedDespiteCancel(Exception):
         self.result = result
 
 
-async def _execute_step(step: StepSnapshot, step_input: dict[str, Any]) -> Any:
+async def _execute_step(
+    step: StepSnapshot, step_input: dict[str, Any], budget_id: str | None = None
+) -> Any:
+    if budget_id is not None:
+        step_input = {**step_input, BUDGET_PAYLOAD_KEY: budget_id}
     call = workflow.execute_activity(
         step.activity_type,
         step_input,
@@ -222,6 +228,7 @@ class _Undo:
 class DynamicWorkflow:
     def __init__(self) -> None:
         self._compensation: dict[str, Any] | None = None
+        self._control_enabled = False
 
     @workflow.query
     def compensation(self) -> dict[str, Any] | None:
@@ -230,6 +237,12 @@ class DynamicWorkflow:
 
     @workflow.run
     async def run(self, input: DynamicWorkflowInput) -> DynamicWorkflowResult:
+        return await run_with_lifetime(self._run(input), input.lifetime_seconds)
+
+    async def _run(self, input: DynamicWorkflowInput) -> DynamicWorkflowResult:
+        self._control_enabled = (
+            getattr(input, "execution_control", False) or input.budget_id is not None
+        )
         steps = input.definition.steps
         # The API validates definitions; this guards direct starts (e.g. CLI).
         if not 1 <= len(steps) <= MAX_WORKFLOW_STEPS:
@@ -254,7 +267,12 @@ class DynamicWorkflow:
         payload: dict[str, Any] = input.input
         results: list[StepResult] = []
         outputs: dict[str, dict[str, Any]] = {}
-        for step in steps:
+        for frozen_step in steps:
+            step = (
+                replace(frozen_step, cancellation=CANCEL_WAIT)
+                if self._control_enabled
+                else frozen_step
+            )
             step_input = payload
             if step.input_mapping is not None:
                 try:
@@ -278,7 +296,7 @@ class DynamicWorkflow:
                         ) from None
                     raise failure from None
             try:
-                payload = await _execute_step(step, step_input)
+                payload = await _execute_step(step, step_input, input.budget_id)
             except _CompletedDespiteCancel as done:
                 outputs[step.id] = done.result
                 results.append(
@@ -383,7 +401,14 @@ class DynamicWorkflow:
         )
 
     async def _compensate(self, undo: list[_Undo]) -> dict[str, Any]:
-        return await run_compensations(undo)
+        if not self._control_enabled:
+            return await run_compensations(undo)
+        cleanup = asyncio.create_task(run_compensations(undo))
+        try:
+            return await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            self._compensation = await cleanup
+            raise
 
 
 async def run_compensations(undo: list[_Undo]) -> dict[str, Any]:

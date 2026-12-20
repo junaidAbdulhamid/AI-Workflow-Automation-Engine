@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -41,7 +42,7 @@ class TimestampMixin:
     # Fetch server-generated timestamps (now()) via RETURNING on INSERT/UPDATE,
     # so reading them after a commit never triggers a lazy load, which async
     # sessions cannot do implicitly.
-    __mapper_args__ = {"eager_defaults": True}
+    __mapper_args__: ClassVar[dict[str, Any]] = {"eager_defaults": True}
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -98,6 +99,7 @@ class ExecutionRecord(TimestampMixin, Base):
         index=True,
     )
     workflow_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    owner: Mapped[str | None] = mapped_column(String(100), index=True)
     definition_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     temporal_workflow_id: Mapped[str] = mapped_column(
         String(255), nullable=False, unique=True
@@ -183,3 +185,64 @@ class SavedReport(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class ApprovalRecord(Base):
+    """Latest searchable projection of a Temporal approval."""
+
+    __tablename__ = "approval_records"
+
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id", ondelete="CASCADE"), primary_key=True
+    )
+    workflow_id: Mapped[str] = mapped_column(String(1024), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(63), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    content_version: Mapped[str] = mapped_column(String(64))
+    reviewer: Mapped[str | None] = mapped_column(String(100), index=True)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision: Mapped[int] = mapped_column(Integer)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class ApprovalAuditEvent(Base):
+    """An immutable opening or resolution event."""
+
+    __tablename__ = "approval_audit_events"
+
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id", ondelete="CASCADE"), primary_key=True
+    )
+    workflow_id: Mapped[str] = mapped_column(String(1024), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(63), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class ExecutionBudget(Base):
+    __tablename__ = "execution_budgets"
+
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id", ondelete="CASCADE"), primary_key=True
+    )
+    limits: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    charged: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    leases: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    active_ms: Mapped[int] = mapped_column(BigInteger, default=0)
+    active_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BudgetReservation(Base):
+    __tablename__ = "budget_reservations"
+
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("execution_budgets.execution_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    reservation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    reserved: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    actual: Mapped[dict[str, Any] | None] = mapped_column(JSONB)

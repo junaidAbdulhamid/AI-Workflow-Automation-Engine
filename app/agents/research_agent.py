@@ -30,7 +30,7 @@ README section "Activity-level recovery vs node-level checkpointing").
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
@@ -140,6 +140,7 @@ class ResearchAgent:
         limits: AgentLimits,
         *,
         on_progress: Callable[[str], None] | None = None,
+        before_iteration: Callable[[], Awaitable[None]] | None = None,
         model: str | None = None,
     ):
         self._llm = llm
@@ -147,6 +148,7 @@ class ResearchAgent:
         self._limits = limits
         self._progress = on_progress or (lambda _node: None)
         self._model = model
+        self._before_iteration = before_iteration
         self.trace: list[str] = []
         self._graph = self._build()
 
@@ -222,6 +224,8 @@ class ResearchAgent:
 
     async def _plan(self, state: AgentState) -> dict[str, Any]:
         self._enter("plan")
+        if self._before_iteration is not None:
+            await self._before_iteration()
         req = state["request"]
         result = await self._llm.generate(
             task="agent.plan",
@@ -389,6 +393,8 @@ class ResearchAgent:
 
     async def _refine(self, state: AgentState) -> dict[str, Any]:
         self._enter("refine")
+        if self._before_iteration is not None:
+            await self._before_iteration()
         return {
             "pending": [state["refined_query"]],
             "refinements": state["refinements"] + 1,

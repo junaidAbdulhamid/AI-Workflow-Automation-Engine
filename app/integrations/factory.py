@@ -6,7 +6,9 @@ across event loops). Tests replace them with ``monkeypatch.setattr``.
 
 from __future__ import annotations
 
+from app.activities.budget import current_budget
 from app.integrations import errors as e
+from app.integrations.budgeted_llm import BudgetedLLMProvider
 from app.integrations.errors import IntegrationError
 from app.integrations.llm import LLMProvider, MockLLMProvider, OpenAIProvider
 from app.integrations.notify import MOCK_EMAIL, NotificationProvider
@@ -32,9 +34,15 @@ def _checked(settings: AISettings | None, scope: Scope) -> AISettings:
 
 def build_llm_provider(settings: AISettings | None = None) -> LLMProvider:
     settings = _checked(settings, "llm")
-    if settings.llm_provider == "openai":
-        return OpenAIProvider(settings)
-    return MockLLMProvider()
+    provider: LLMProvider = (
+        OpenAIProvider(settings)
+        if settings.llm_provider == "openai"
+        else MockLLMProvider()
+    )
+    budget = current_budget.get()
+    if budget is not None:
+        return BudgetedLLMProvider(provider, budget, settings.llm_max_output_tokens)
+    return provider
 
 
 def build_rag_client(settings: AISettings | None = None) -> RAGClient:

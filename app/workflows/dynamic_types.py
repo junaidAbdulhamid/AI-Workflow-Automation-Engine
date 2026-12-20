@@ -142,6 +142,9 @@ class DynamicWorkflowInput:
     execution_id: str
     definition: DefinitionSnapshot
     input: dict[str, Any]
+    budget_id: str | None = None
+    lifetime_seconds: float | None = None
+    execution_control: bool = False
 
 
 @dataclass

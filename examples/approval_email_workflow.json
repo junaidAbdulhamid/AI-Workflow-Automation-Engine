@@ -1,0 +1,51 @@
+{
+  "name": "draft-approve-email",
+  "definition": {
+    "inputs": {
+      "notes": {"type": "string", "max_length": 5000},
+      "subject": {"type": "string", "max_length": 200},
+      "recipient": {"type": "string", "max_length": 254}
+    },
+    "output": "send",
+    "nodes": [
+      {
+        "id": "draft",
+        "activity": "llm.summarize",
+        "input": {"text": "$input.notes", "max_words": 150}
+      },
+      {
+        "id": "review",
+        "depends_on": ["draft"],
+        "human_approval": {
+          "reviewers": ["reviewer"],
+          "deadline_seconds": 3600,
+          "allow_edit": true,
+          "editable_fields": ["subject", "body"],
+          "on_rejection": "skip",
+          "on_expiration": "fail",
+          "fields": {
+            "to": {"type": "string", "max_length": 254},
+            "subject": {"type": "string", "max_length": 200},
+            "body": {"type": "string", "max_length": 10000}
+          }
+        },
+        "input": {
+          "to": "$input.recipient",
+          "subject": "$input.subject",
+          "body": "$steps.draft.summary"
+        }
+      },
+      {
+        "id": "send",
+        "activity": "notify.send_email",
+        "depends_on": ["review"],
+        "input": {
+          "to": "$steps.review.to",
+          "subject": "$steps.review.subject",
+          "body": "$steps.review.body"
+        },
+        "compensation": {"activity": "notify.send_correction"}
+      }
+    ]
+  }
+}

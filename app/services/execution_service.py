@@ -56,6 +56,7 @@ from app.db.models import (
     START_FAILED,
     START_PENDING,
     START_STARTED,
+    ExecutionBudget,
     ExecutionRecord,
 )
 from app.registry.activities import get_activity
@@ -80,6 +81,7 @@ from app.services.errors import (
     TemporalStartFailedError,
     TemporalUnavailableError,
 )
+from app.workflows.control_types import EXECUTION_WORKFLOW_PREFIX
 from app.workflows.dynamic_types import (
     DefinitionSnapshot,
     DynamicWorkflowInput,
@@ -87,6 +89,7 @@ from app.workflows.dynamic_types import (
 )
 from app.workflows.dynamic_workflow import DynamicWorkflow
 from app.workflows.graph_types import (
+    CONTROL_SNAPSHOT_VERSION,
     GraphSnapshot,
     GraphWorkflowInput,
     GraphWorkflowResult,
@@ -135,7 +138,7 @@ def _is_temporal_connectivity_error(err: BaseException) -> bool:
 
 
 def temporal_workflow_id(execution_id: uuid.UUID) -> str:
-    return f"dynamic-execution-{execution_id}"
+    return f"{EXECUTION_WORKFLOW_PREFIX}{execution_id}"
 
 
 def derive_execution_id(
@@ -147,10 +150,13 @@ def derive_execution_id(
 
 
 def request_fingerprint(
-    workflow_id: uuid.UUID, normalised_input: dict[str, Any]
+    workflow_id: uuid.UUID, normalised_input: dict[str, Any], budget: dict | None = None
 ) -> str:
+    request = {"workflow_id": str(workflow_id), "input": normalised_input}
+    if budget:
+        request["budget"] = budget
     canonical = json.dumps(
-        {"workflow_id": str(workflow_id), "input": normalised_input},
+        request,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -215,9 +221,15 @@ class ExecutionService:
         workflow_id: uuid.UUID,
         raw_input: Any,
         idempotency_key: str | None,
+        *,
+        owner: str | None = None,
+        budget: dict | None = None,
+        budget_rates: dict | None = None,
     ) -> tuple[ExecutionView, bool]:
         """Record and start an execution. Returns (view, replayed)."""
         workflow = await workflow_service.get_workflow(self._session, workflow_id)
+        if owner is not None and workflow.owner != owner and not workflow.shared:
+            raise NotFoundError("Workflow not found")
         parsed = parse_definition(workflow.definition)
         snapshot: DefinitionSnapshot | GraphSnapshot
         if isinstance(parsed, GraphDefinition):
@@ -229,8 +241,23 @@ class ExecutionService:
                 workflow, parsed, raw_input
             )
 
-        fingerprint = request_fingerprint(workflow.id, normalised_input)
-        execution_id = derive_execution_id(workflow.id, idempotency_key)
+        if (
+            isinstance(snapshot, GraphSnapshot)
+            and snapshot.snapshot_version >= CONTROL_SNAPSHOT_VERSION
+            and owner is None
+        ):
+            raise NotFoundError("Workflow requires an authenticated execution owner")
+        if budget and owner is None:
+            raise InputInvalidError(
+                "Execution budgets require an authenticated identity"
+            )
+        fingerprint = request_fingerprint(workflow.id, normalised_input, budget)
+        scoped_key = (
+            hashlib.sha256(json.dumps([owner, idempotency_key]).encode()).hexdigest()
+            if owner is not None and idempotency_key is not None
+            else idempotency_key
+        )
+        execution_id = derive_execution_id(workflow.id, scoped_key)
 
         record = await self._session.get(ExecutionRecord, execution_id)
         replayed = record is not None
@@ -241,11 +268,15 @@ class ExecutionService:
                 workflow_version=workflow.version,
                 snapshot=snapshot,
                 normalised_input=normalised_input,
-                idempotency_key=idempotency_key,
+                idempotency_key=scoped_key,
                 fingerprint=fingerprint,
+                owner=owner,
+                budget={**(budget_rates or {}), **budget} if budget else None,
             )
             replayed = not created
 
+        if record.owner != owner:
+            raise NotFoundError("Execution not found")
         if record.request_hash != fingerprint:
             raise IdempotencyConflictError(
                 "Idempotency-Key was already used with a different request",
@@ -346,12 +377,15 @@ class ExecutionService:
         normalised_input: dict[str, Any],
         idempotency_key: str | None,
         fingerprint: str,
+        owner: str | None,
+        budget: dict | None,
     ) -> tuple[ExecutionRecord, bool]:
         """Insert the row; returns (record, created)."""
         record = ExecutionRecord(
             id=execution_id,
             workflow_id=workflow_id,
             workflow_version=workflow_version,
+            owner=owner,
             definition_snapshot=asdict(snapshot),
             temporal_workflow_id=temporal_workflow_id(execution_id),
             input=normalised_input,
@@ -361,6 +395,11 @@ class ExecutionService:
         )
         self._session.add(record)
         try:
+            if budget is not None:
+                await self._session.flush()
+                self._session.add(
+                    ExecutionBudget(execution_id=execution_id, limits=budget)
+                )
             await self._session.commit()
             return record, True
         except IntegrityError:
@@ -373,12 +412,22 @@ class ExecutionService:
 
     async def _ensure_started(self, record: ExecutionRecord) -> None:
         """Start (or attach to) the Temporal workflow; update start_state."""
+        budget = (
+            await self._session.get(ExecutionBudget, record.id)
+            if record.owner
+            else None
+        )
+        budget_id = str(record.id) if budget is not None else None
+        lifetime = budget.limits.get("lifetime_seconds") if budget is not None else None
         if is_graph_snapshot(record.definition_snapshot):
             run: Any = GraphWorkflow.run
             arg: Any = GraphWorkflowInput(
                 execution_id=str(record.id),
                 definition=GraphSnapshot.from_dict(record.definition_snapshot),
                 input=record.input,
+                owner=record.owner,
+                budget_id=budget_id,
+                lifetime_seconds=lifetime,
             )
         else:
             run = DynamicWorkflow.run
@@ -386,6 +435,9 @@ class ExecutionService:
                 execution_id=str(record.id),
                 definition=DefinitionSnapshot.from_dict(record.definition_snapshot),
                 input=record.input,
+                budget_id=budget_id,
+                lifetime_seconds=lifetime,
+                execution_control=record.owner is not None,
             )
         try:
             handle = await self._client.start_workflow(
@@ -497,14 +549,22 @@ class ExecutionService:
             temporal_closed_at=description.close_time,
         )
 
-    async def get_execution(self, execution_id: uuid.UUID) -> ExecutionView:
-        return await self._view(await self._get_record(execution_id))
+    async def get_execution(
+        self, execution_id: uuid.UUID, *, owner: str | None = None
+    ) -> ExecutionView:
+        return await self._view(await self._get_record(execution_id, owner=owner))
 
     async def list_executions(
-        self, *, workflow_id: uuid.UUID | None, limit: int, offset: int
+        self,
+        *,
+        workflow_id: uuid.UUID | None,
+        limit: int,
+        offset: int,
+        owner: str | None = None,
     ) -> tuple[list[ExecutionView], int]:
-        query = select(ExecutionRecord)
-        count = select(func.count()).select_from(ExecutionRecord)
+        scope = ExecutionRecord.owner == owner
+        query = select(ExecutionRecord).where(scope)
+        count = select(func.count()).select_from(ExecutionRecord).where(scope)
         if workflow_id is not None:
             query = query.where(ExecutionRecord.workflow_id == workflow_id)
             count = count.where(ExecutionRecord.workflow_id == workflow_id)
@@ -530,9 +590,11 @@ class ExecutionService:
 
     # ----------------------------------------------------------------- result
 
-    async def get_result(self, execution_id: uuid.UUID) -> ExecutionOutcome:
+    async def get_result(
+        self, execution_id: uuid.UUID, *, owner: str | None = None
+    ) -> ExecutionOutcome:
         """Result of a finished execution; never waits for a running one."""
-        view = await self._view(await self._get_record(execution_id))
+        view = await self._view(await self._get_record(execution_id, owner=owner))
         record = view.record
         if view.status in NON_TERMINAL_STATUSES:
             return ExecutionOutcome(view)
@@ -583,21 +645,23 @@ class ExecutionService:
 
     # ------------------------------------------------------------------ nodes
 
-    async def get_nodes(self, execution_id: uuid.UUID) -> dict[str, Any]:
+    async def get_nodes(
+        self, execution_id: uuid.UUID, *, owner: str | None = None
+    ) -> dict[str, Any]:
         """Node-level state of a graph execution, as Temporal reports it.
 
         Running: the workflow's ``graph`` query (needs a worker). Closed: the
         result or the failure details, which carry every node's state, with
         the query as a fallback (a cancelled run has no failure details).
         """
-        record = await self._get_record(execution_id)
+        record = await self._get_record(execution_id, owner=owner)
         if not is_graph_snapshot(record.definition_snapshot):
             raise ConflictError(
                 "Execution runs a sequential (steps) definition; node states "
                 "exist only for graph definitions. Use /result for steps.",
                 {"execution_id": str(record.id)},
             )
-        outcome = await self.get_result(execution_id)
+        outcome = await self.get_result(execution_id, owner=owner)
         nodes: list[dict[str, Any]] | None = None
         compensation: Any = None
         source = "query"
@@ -659,8 +723,10 @@ class ExecutionService:
             counts[record.start_state] += 1
         return counts
 
-    async def _get_record(self, execution_id: uuid.UUID) -> ExecutionRecord:
+    async def _get_record(
+        self, execution_id: uuid.UUID, *, owner: str | None = None
+    ) -> ExecutionRecord:
         record = await self._session.get(ExecutionRecord, execution_id)
-        if record is None:
+        if record is None or record.owner != owner:
             raise NotFoundError(f"Execution {execution_id} not found")
         return record

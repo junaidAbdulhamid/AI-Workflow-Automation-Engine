@@ -1327,3 +1327,106 @@ Every test uses mock providers. Database tests use `workflow_engine_test`, and T
 - **Parent-close policy** `abandon` isn't supported, by design.
 - **Docker:** the worker image and `docker compose --profile workers` configuration were validated with `docker compose config` but not built during development. Temporal itself is not containerised; it runs via the CLI on the host.
 - Human approval steps, a visual workflow builder and production deployment are out of scope for this module.
+
+---
+
+# Module 2.3: Human approvals and execution control
+
+A graph can pause one branch for human review while its other branches continue. The worker uses a Temporal condition and timer for each pending approval. Pending decisions survive a worker restart.
+
+```mermaid
+flowchart LR
+    Caller -->|"Start / inspect / cancel"| API["FastAPI"]
+    Reviewer -->|"List / inspect / decide"| API
+    API -->|"Queries, Updates, cancellation"| Temporal
+    Temporal -->|"Graph tasks and durable timers"| Worker
+    Worker -->|"Approval projection activities"| Audit[("PostgreSQL approval records and events")]
+    Worker -->|"Reserve before provider and tool calls"| Budget[("PostgreSQL budget ledger")]
+    Worker -->|"Approved content"| Send["Mock email activity"]
+```
+
+## Run the approval example
+
+Start the existing PostgreSQL and Temporal development services, apply migrations with `alembic upgrade head`, and start `python -m app.temporal.worker`. Set these environment variables before starting the API with `uvicorn app.api.main:app --host 127.0.0.1`.
+
+```bash
+export EXECUTION_CONTROL_DEVELOPMENT=true
+export ALLOW_NON_LOCAL_CLIENTS=false
+export LLM_PROVIDER=mock
+export NOTIFY_PROVIDER=mock
+control_owner_token="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+control_reviewer_token="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export EXECUTION_CONTROL_TOKENS="{\"owner\":\"$control_owner_token\",\"reviewer\":\"$control_reviewer_token\"}"
+```
+
+Use the same shell for these requests. The example drafts an email body from notes, exposes the content to the owner and named reviewer, and sends the approved version through the mock provider. The reviewer can edit the subject and body. The recipient is immutable. The example skips the send on rejection and fails the workflow on expiration. See [the complete workflow JSON](examples/approval_email_workflow.json).
+
+```bash
+control_url=http://127.0.0.1:8000
+control_workflow_id=$(curl -fsS "$control_url/workflows" \
+  -H "Authorization: Bearer $control_owner_token" \
+  -H "Content-Type: application/json" \
+  --data-binary @examples/approval_email_workflow.json | jq -r .id)
+
+control_execution_id=$(curl -fsS "$control_url/workflows/$control_workflow_id/execute" \
+  -H "Authorization: Bearer $control_owner_token" \
+  -H "Content-Type: application/json" -H "Idempotency-Key: shipment-notice-001" \
+  -d '{"input":{"notes":"The shipment arrives Tuesday.","subject":"Shipment notice","recipient":"ops@example.com"},"budget":{"llm_tokens":10000,"estimated_cost_micros":250000,"active_seconds":60,"lifetime_seconds":7200}}' \
+  | jq -r .execution_id)
+
+curl -fsS "$control_url/approvals" -H "Authorization: Bearer $control_reviewer_token"
+```
+
+Once the approval appears, retrieve the bound version and submit a decision.
+
+```bash
+control_approval="$control_url/executions/$control_execution_id/approvals/review"
+control_version=$(curl -fsS "$control_approval" \
+  -H "Authorization: Bearer $control_reviewer_token" | jq -r .content_version)
+
+jq -n --arg version "$control_version" \
+  '{request_id:"shipment-decision-001",content_version:$version,decision:"approved"}' \
+  | curl -fsS "$control_approval/decision" -H "Authorization: Bearer $control_reviewer_token" \
+    -H "Content-Type: application/json" --data-binary @-
+
+curl -fsS "$control_url/executions/$control_execution_id/result" \
+  -H "Authorization: Bearer $control_owner_token"
+```
+
+- Send `decision: "rejected"` to reject. For an editable approval, send a complete replacement object as `edited_output`. The workflow validates its declared fields, size, and immutable fields before exposing the accepted output to downstream nodes. Both the original and accepted content hashes are retained.
+- Reuse the same `request_id` and body after a timeout. An exact retry returns the recorded decision. Changed content, conflicting decisions, and expired approvals return `409`. For a child workflow, use the `branch` returned by `GET /approvals` as a query parameter on detail and decision routes.
+- Use `GET /executions/{id}` for Temporal execution status and `GET /executions/{id}/nodes` for graph state. Pending nodes show `WAITING_APPROVAL`. Reviewers can see and decide approvals assigned to them. The execution state, result, and cancellation endpoints are scoped to the initiator.
+- Development identities require loopback access, explicit development mode, and a matching bearer token of at least 32 characters. `X-Owner` remains legacy workflow metadata. Existing anonymous runs retain their legacy local read paths and cannot be claimed for cancellation through the control API. Keep Temporal and its credentials restricted to trusted operators and workers.
+
+## Cancellation, audit, and reconciliation
+
+`POST /executions/{id}/cancel` issues Temporal's cooperative cancellation request and returns `202`. The `request_execution_cancel` Signal is an asynchronous option for trusted Temporal clients on control-enabled graph runs. The `graph` and `approvals` Queries are read-only. Approval decisions use the `decide_approval` Update.
+
+A cancelling graph stops scheduling forward work and requests cancellation of active activities and children. Heartbeating activities can acknowledge cancellation during execution. Work that cannot acknowledge immediately may finish before cleanup runs. Saga compensations run for local side effects with registered compensators. An in-flight child runs its own Saga. A child that completed before its parent was cancelled has already closed and cannot be rolled back by the parent. Forced termination is available only through operator access to Temporal and can interrupt cleanup.
+
+Temporal is authoritative. PostgreSQL stores the latest searchable approval projection and immutable opening and resolution events. Projection writes are idempotent and revisions prevent stale writes from reverting a decision. The approval detail and decision paths repair known projections from Temporal. If the initial projection was lost, run `python -m scripts.reconcile_approvals EXECUTION_ID` while the run history is retained and a worker can serve its Queries. This command also traverses child graphs. Pending lists show only discoverable approvals and verify their status with Temporal.
+
+## Execution budgets
+
+Send a `budget` object on execution startup. Omitted limits are unlimited. Children share their root execution's PostgreSQL ledger.
+
+| Limit | Accounting |
+| --- | --- |
+| `llm_tokens` | Reserve a request estimate plus the provider's configured output cap. Reconcile when the provider reports usage. |
+| `estimated_cost_micros` | Estimated millionths of a US dollar. Set input and output rates via `BUDGET_INPUT_MICROS_PER_1K_TOKENS` and `BUDGET_OUTPUT_MICROS_PER_1K_TOKENS`, and a per-external-tool estimate via `BUDGET_EXTERNAL_TOOL_MICROS`. Rates are frozen at execution start. |
+| `tool_calls` | Count each LangGraph tool dispatch and standalone RAG or web search call. |
+| `agent_iterations` | Count the initial LangGraph planning round and every refinement round. |
+| `active_seconds` | Count elapsed worker activity time across the root and children, once during overlapping attempts. Human-only waiting, task-queue time, and retry backoff do not consume active time. Lost attempts can retain a lease until its deadline. |
+| `lifetime_seconds` | Count Temporal elapsed time from start, including approval waiting and retry delays. Expiration stops forward work before cooperative cleanup. |
+
+Reservations lock the root budget row and commit before dispatch. Failed, cancelled, or unknown provider attempts conservatively retain their reservation. Temporal retries reserve again. An unexpectedly larger provider usage report is recorded and can exhaust the budget. Pricing and input-token admission are estimates, so the cost budget is not an exact provider billing cap. Saga compensation and approval audit writes continue independently of the forward-work budget.
+
+## Verification
+
+```bash
+alembic heads
+pytest -q tests/test_execution_control.py tests/test_replay_compat.py
+pytest -q
+```
+
+Run the tests against the disposable PostgreSQL test database. Paid integrations and outbound email are mocked in the test suite.

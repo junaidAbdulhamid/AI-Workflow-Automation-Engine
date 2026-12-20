@@ -30,6 +30,8 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from app.activities import persistence
+from app.activities.budget import BudgetInterceptor
+from app.activities.control import project_approval_activity
 from app.activities.pipeline import validate_step_delay_setting
 from app.activities.research import (
     generate_report,
@@ -68,8 +70,14 @@ def build_worker(client: Client, task_queue: str) -> Worker:
         # Module 1.1's ResearchWorkflow, the registry-driven DynamicWorkflow
         # and the Module 2.2 GraphWorkflow (activities come from the registry).
         workflows=WORKFLOWS,
-        activities=[research_company, generate_report, *worker_activities()],
+        activities=[
+            research_company,
+            generate_report,
+            project_approval_activity,
+            *worker_activities(),
+        ],
         graceful_shutdown_timeout=GRACEFUL_SHUTDOWN,
+        interceptors=[BudgetInterceptor()],
     )
 
 
@@ -83,7 +91,11 @@ def pool_plan(routes: TaskRoutes, pools: list[str]) -> dict[str, dict[str, Any]]
         entry["pools"].append(pool)
         if pool == POOL_ORCHESTRATION:
             entry["workflows"] += WORKFLOWS
-            entry["activities"] += [research_company, generate_report]
+            entry["activities"] += [
+                research_company,
+                generate_report,
+                project_approval_activity,
+            ]
         else:
             entry["activities"] += worker_activities(pool)
     return plan
@@ -99,6 +111,7 @@ def build_pool_workers(
             workflows=entry["workflows"],
             activities=entry["activities"],
             graceful_shutdown_timeout=GRACEFUL_SHUTDOWN,
+            interceptors=[BudgetInterceptor()],
         )
         for queue, entry in pool_plan(routes, pools).items()
     ]

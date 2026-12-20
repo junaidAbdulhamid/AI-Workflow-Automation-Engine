@@ -15,6 +15,7 @@ from app.activities.ai_schemas import (
     WebSearchInput,
     WebSearchOutput,
 )
+from app.activities.budget import charge_tool
 from app.activities.common import (
     dump_step_output,
     keep_alive,
@@ -32,6 +33,7 @@ async def rag_query_activity(payload: dict) -> dict:
     try:
         client = factory.build_rag_client()
         async with keep_alive():
+            await charge_tool(client.name != "mock")
             answer = await client.query(data.question)
     except IntegrationError as err:
         raise_application_error(err)
@@ -51,6 +53,7 @@ async def web_search_activity(payload: dict) -> dict:
     try:
         provider = factory.build_search_provider()
         async with keep_alive():
+            await charge_tool(provider.name != "mock")
             response = await provider.search(data.query, limit)
     except IntegrationError as err:
         raise_application_error(err)

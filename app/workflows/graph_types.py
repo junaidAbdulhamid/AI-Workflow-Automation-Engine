@@ -17,6 +17,7 @@ from typing import Any
 from app.workflows.dynamic_types import StepSnapshot
 
 GRAPH_SNAPSHOT_VERSION = 4
+CONTROL_SNAPSHOT_VERSION = 5
 SNAPSHOT_KIND_GRAPH = "graph"
 
 MAX_GRAPH_NODES = 50
@@ -28,6 +29,7 @@ MAX_NESTING_DEPTH = 3  # parent -> child -> grandchild
 # Node kinds.
 NODE_ACTIVITY = "activity"
 NODE_CHILD = "child"
+NODE_APPROVAL = "human_approval"
 
 # Join policies: when a node with several dependencies may run.
 JOIN_ALL = "all"  # every dependency completed; skipped if any was skipped
@@ -46,6 +48,7 @@ PARENT_CLOSE_REQUEST_CANCEL = "request_cancel"
 PENDING = "PENDING"
 READY = "READY"
 RUNNING = "RUNNING"
+WAITING_APPROVAL = "WAITING_APPROVAL"
 COMPLETED = "COMPLETED"
 FAILED = "FAILED"
 CANCELLED = "CANCELLED"
@@ -90,6 +93,8 @@ class NodeSnapshot:
     step: StepSnapshot | None = None  # activity nodes
     child: ChildSnapshot | None = None  # child workflow nodes
 
+    approval: dict[str, Any] | None = None
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NodeSnapshot:
         values = dict(data)
@@ -131,6 +136,9 @@ class GraphWorkflowInput:
     execution_id: str
     definition: GraphSnapshot
     input: dict[str, Any]
+    budget_id: str | None = None
+    lifetime_seconds: float | None = None
+    owner: str | None = None
 
 
 @dataclass

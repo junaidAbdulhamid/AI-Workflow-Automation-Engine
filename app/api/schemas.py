@@ -76,6 +76,17 @@ class WorkflowList(BaseModel):
     offset: int
 
 
+class ExecutionBudgetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    llm_tokens: int | None = Field(default=None, ge=0, le=10**12)
+    estimated_cost_micros: int | None = Field(default=None, ge=0, le=10**12)
+    tool_calls: int | None = Field(default=None, ge=0, le=10**9)
+    agent_iterations: int | None = Field(default=None, ge=0, le=10**9)
+    active_seconds: int | None = Field(default=None, ge=1, le=86400 * 30)
+    lifetime_seconds: int | None = Field(default=None, ge=1, le=86400 * 30)
+
+
 class ExecuteRequest(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -89,6 +100,8 @@ class ExecuteRequest(BaseModel):
             "'inputs', or the first step's schema if it declares none."
         ),
     )
+
+    budget: ExecutionBudgetIn | None = None
 
 
 class ExecutionLinks(BaseModel):

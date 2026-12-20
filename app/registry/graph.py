@@ -106,12 +106,15 @@ from app.registry.routing import TaskRoutes
 from app.workflows import conditions
 from app.workflows.graph_mapping import COALESCE, coalesce_problem
 from app.workflows.graph_types import (
+    CONTROL_SNAPSHOT_VERSION,
     DEFAULT_CONCURRENCY,
+    GRAPH_SNAPSHOT_VERSION,
     MAX_CONCURRENCY,
     MAX_DEPENDENCIES,
     MAX_GRAPH_NODES,
     MAX_NESTING_DEPTH,
     NODE_ACTIVITY,
+    NODE_APPROVAL,
     NODE_CHILD,
     ChildSnapshot,
     GraphSnapshot,
@@ -152,6 +155,34 @@ class ChildWorkflowRef(BaseModel):
     execution_timeout_seconds: float = Field(default=1800, ge=10, le=7200)
 
 
+class HumanApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reviewers: list[Annotated[str, Field(pattern=OWNER_PATTERN)]] = Field(
+        default_factory=list, max_length=20
+    )
+    deadline_seconds: int = Field(gt=0, le=30 * 86400)
+    allow_edit: bool = False
+    editable_fields: list[str] | None = Field(
+        default=None, max_length=MAX_DECLARED_INPUTS
+    )
+    on_rejection: Literal["fail", "skip"] = "fail"
+    on_expiration: Literal["fail", "skip"] = "fail"
+    fields: dict[Annotated[str, Field(pattern=INPUT_NAME_PATTERN)], InputFieldSpec] = (
+        Field(min_length=1, max_length=MAX_DECLARED_INPUTS)
+    )
+
+    @model_validator(mode="after")
+    def _editable_fields(self) -> HumanApproval:
+        if self.editable_fields is not None and (
+            not self.allow_edit or set(self.editable_fields) - self.fields.keys()
+        ):
+            raise ValueError(
+                "editable_fields must name declared fields and require allow_edit"
+            )
+        return self
+
+
 class GraphNode(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -164,6 +195,7 @@ class GraphNode(BaseModel):
     workflow: ChildWorkflowRef | None = Field(
         default=None, description="Run an existing workflow as a child instead."
     )
+    human_approval: HumanApproval | None = None
     depends_on: list[str] = Field(default_factory=list, max_length=MAX_DEPENDENCIES)
     join: Literal["all", "any"] = "all"
     when: dict[str, Any] | None = Field(
@@ -190,8 +222,22 @@ class GraphNode(BaseModel):
 
     @model_validator(mode="after")
     def _one_target(self) -> GraphNode:
-        if (self.activity is None) == (self.workflow is None):
-            raise ValueError("set exactly one of 'activity' or 'workflow'")
+        if (
+            sum(
+                target is not None
+                for target in (self.activity, self.workflow, self.human_approval)
+            )
+            != 1
+        ):
+            raise ValueError(
+                "set exactly one of 'activity', 'workflow', or 'human_approval'"
+            )
+        if self.human_approval is not None and (
+            self.version is not None or self.compensation is not None
+        ):
+            raise ValueError(
+                "approval nodes cannot declare activity versions or compensation"
+            )
         if self.workflow is not None and self.version is not None:
             raise ValueError("'version' pins an activity; use 'workflow.version'")
         if self.workflow is not None and self.compensation is not None:
@@ -204,7 +250,14 @@ class GraphNode(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_defaults(self, handler: SerializerFunctionWrapHandler) -> Any:
         data = handler(self)
-        for key in ("activity", "version", "workflow", "when", "compensation"):
+        for key in (
+            "activity",
+            "version",
+            "workflow",
+            "when",
+            "compensation",
+            "human_approval",
+        ):
             if data.get(key) is None:
                 data.pop(key, None)
         if not data.get("depends_on"):
@@ -460,7 +513,13 @@ def _reachability(definition: GraphDefinition, order: list[int]) -> _Reachabilit
             via_deps = all(skippable)
         else:
             via_deps = any(skippable)
-        maybe_skipped[node.id] = node.when is not None or (bool(deps) and via_deps)
+        approval = node.human_approval
+        skippable_approval = approval is not None and (
+            approval.on_rejection == "skip" or approval.on_expiration == "skip"
+        )
+        maybe_skipped[node.id] = (
+            node.when is not None or skippable_approval or (bool(deps) and via_deps)
+        )
         per_dep = [{d} | guaranteed[d] for d in deps]
         if not per_dep:
             sure: set[str] = set()
@@ -952,7 +1011,7 @@ def compile_graph(
                         )
                     )
             effective |= act.permissions
-        else:
+        elif node.workflow is not None:
             child, found = _child_issues(
                 i, node, parent_name=name, ctx=ctx, capability_limit=limit
             )
@@ -982,7 +1041,13 @@ def compile_graph(
         if definition.inputs is not None
         else None
     )
+    approval_models = {
+        n.id: declared_input_model(n.human_approval.fields)
+        for n in definition.nodes
+        if n.human_approval is not None
+    }
     output_shapes: dict[str, type[BaseModel] | Shape] = {
+        **approval_models,
         **{k: a.output_model for k, a in activities.items()},
         **{k: CHILD_OUTPUT_SHAPE for k in children},
     }
@@ -992,6 +1057,8 @@ def compile_graph(
             target = activities[node.id].input_model
         elif node.id in children:
             target = children[node.id].input_model
+        elif node.id in approval_models:
+            target = approval_models[node.id]
         if target is not None:
             issues += _mapping_issues(
                 i,
@@ -1021,7 +1088,13 @@ def compile_graph(
         mapping = json.loads(json.dumps(node.input))
         snapshot = NodeSnapshot(
             id=node.id,
-            kind=NODE_ACTIVITY if node.activity is not None else NODE_CHILD,
+            kind=(
+                NODE_APPROVAL
+                if node.human_approval is not None
+                else NODE_ACTIVITY
+                if node.activity is not None
+                else NODE_CHILD
+            ),
             depends_on=list(node.depends_on),
             join=node.join,
             when=json.loads(json.dumps(node.when)) if node.when is not None else None,
@@ -1037,6 +1110,8 @@ def compile_graph(
                 saga=saga,
                 routes=ctx.routes,
             )
+        elif node.human_approval is not None:
+            snapshot.approval = node.human_approval.model_dump(mode="json")
         else:
             snapshot.child = children[node.id].snapshot
         nodes.append(snapshot)
@@ -1056,6 +1131,19 @@ def compile_graph(
         output_node=definition.output,
         capabilities=sorted(declared if declared is not None else effective),
         nesting_depth=ctx.depth,
+        snapshot_version=(
+            CONTROL_SNAPSHOT_VERSION
+            if any(
+                n.approval is not None
+                or (
+                    n.child is not None
+                    and n.child.definition.get("snapshot_version")
+                    == CONTROL_SNAPSHOT_VERSION
+                )
+                for n in nodes
+            )
+            else GRAPH_SNAPSHOT_VERSION
+        ),
     )
     total = _count_nodes(asdict(graph))
     if total > MAX_TOTAL_NODES:

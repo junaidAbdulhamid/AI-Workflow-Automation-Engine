@@ -177,10 +177,12 @@ class ToolExecutor:
         allowed: frozenset[str],
         max_calls: int,
         registry: Mapping[str, ToolSpec] = TOOL_REGISTRY,
+        before_call: Callable[[str], Awaitable[None]] | None = None,
     ):
         self._deps = deps
         self._allowed = allowed
         self._registry = registry
+        self._before_call = before_call
         self.max_calls = max_calls
         self.calls = 0
         self.log: list[str] = []
@@ -217,6 +219,8 @@ class ToolExecutor:
                 f"Invalid arguments for tool {name!r}",
                 retryable=False,
             ) from None
+        if self._before_call is not None:
+            await self._before_call(name)
         self.calls += 1
         self.log.append(name)
         return await spec.handler(self._deps, parsed)

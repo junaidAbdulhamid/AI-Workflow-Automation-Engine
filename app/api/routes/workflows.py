@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Header, Query, Response, status
 
 from app.api.deps import ExecutionServiceDep, SessionDep, SettingsDep
+from app.api.identity import IdentityDep
 from app.api.presenters import execution_out
 from app.api.schemas import (
     ExecuteRequest,
@@ -48,6 +49,7 @@ async def create_workflow(
     session: SessionDep,
     settings: SettingsDep,
     response: Response,
+    identity: IdentityDep,
     owner: OwnerHeader = DEFAULT_OWNER,
 ) -> WorkflowOut:
     """Validate and store a definition. Re-posting a name creates a new version."""
@@ -55,7 +57,7 @@ async def create_workflow(
         session,
         name=body.name,
         definition=body.definition,
-        owner=owner,
+        owner=identity or owner,
         shared=body.shared,
         allowed_capabilities=settings.allowed_capabilities,
     )
@@ -68,6 +70,7 @@ async def validate_workflow(
     body: WorkflowValidate,
     session: SessionDep,
     settings: SettingsDep,
+    identity: IdentityDep,
     owner: OwnerHeader = DEFAULT_OWNER,
 ) -> ValidationResultOut:
     """Validate without storing. 200 with the execution plan, or 422 with issues.
@@ -79,7 +82,7 @@ async def validate_workflow(
         session,
         body.definition,
         name=body.name,
-        owner=owner,
+        owner=identity or owner,
         allowed_capabilities=settings.allowed_capabilities,
     )
     return ValidationResultOut(
@@ -124,6 +127,7 @@ async def execute_workflow(
     service: ExecutionServiceDep,
     settings: SettingsDep,
     response: Response,
+    identity: IdentityDep,
     idempotency_key: Annotated[
         str | None,
         Header(
@@ -135,8 +139,18 @@ async def execute_workflow(
     ] = None,
 ) -> ExecutionOut:
     """Start an execution asynchronously; returns 202 without waiting."""
+    budget = body.budget.model_dump(exclude_none=True) if body.budget else None
     view, replayed = await service.start_execution(
-        workflow_id, body.input, idempotency_key
+        workflow_id,
+        body.input,
+        idempotency_key,
+        owner=identity,
+        budget=budget,
+        budget_rates={
+            "input_micros_per_1k_tokens": settings.budget_input_micros_per_1k_tokens,
+            "output_micros_per_1k_tokens": settings.budget_output_micros_per_1k_tokens,
+            "external_tool_micros": settings.budget_external_tool_micros,
+        },
     )
     response.headers["Location"] = f"/executions/{view.record.id}"
     if replayed:
