@@ -1430,3 +1430,67 @@ pytest -q
 ```
 
 Run the tests against the disposable PostgreSQL test database. Paid integrations and outbound email are mocked in the test suite.
+
+---
+
+# Module 3.1: Visual workflow console
+
+The Next.js console adds Overview, Workflows, Executions, Approvals, Templates, and Settings. The graph builder uses React Flow and keeps its draft and undo history in Zustand. TanStack Query loads server state, and Recharts shows counts from actual execution results.
+
+```mermaid
+flowchart LR
+    Browser["Next.js console"] -->|"Same-origin API and SSE"| Proxy["Next.js server routes"]
+    Proxy -->|"Development bearer identity"| API["FastAPI"]
+    API -->|"Immutable definitions, canvas layout, usage ledger"| DB[("PostgreSQL")]
+    API -->|"Validate, start, query, update, cancel"| Temporal["Temporal"]
+    Temporal --> Workers["Workflow and activity workers"]
+```
+
+## Start locally
+
+Start PostgreSQL and Temporal using the existing setup. Run `alembic upgrade head` and start the worker with `python -m app.temporal.worker`. Follow the development token setup in Module 2.3. Start FastAPI bound to loopback with `uvicorn app.api.main:app --host 127.0.0.1 --port 8000`. Keep the worker on mock providers when exploring the templates.
+
+In another terminal:
+
+```bash
+cd frontend
+npm ci
+ENGINE_API_URL=http://127.0.0.1:8000 \
+FRONTEND_ORIGIN=http://127.0.0.1:3000 \
+npm run dev -- --hostname 127.0.0.1
+```
+
+Open `http://127.0.0.1:3000` and sign in with your configured development bearer token. The Next.js server keeps the bearer token in process memory and issues an opaque, HTTP-only session cookie. Use the same origin as the browser URL for `FRONTEND_ORIGIN`. `ENGINE_API_URL` is server-side. Provider credentials stay with the worker. Sign in again after restarting the console server.
+
+## Workflows and templates
+
+Drag or click activities in the library and connect their handles. The inspector generates activity fields from the authorized registry schemas. Enter literal values or references such as `$input.topic` and `$steps.research.summary`. The mapping editor also accepts objects and coalescing expressions supported by the backend. Configure guarded edges or a condition node to generate downstream predicates. The builder rejects condition layouts that cannot be expressed faithfully as backend dependencies and `when` predicates.
+
+Validate before publishing. FastAPI remains responsible for executable schema, reference, capability, and child version validation. Publishing creates a new immutable version and stores canvas metadata separately. Editing a sequential definition uses its original step contract. Duplicating starts a new workflow name. The nested template can create its example child workflow and pin the returned version in the parent draft.
+
+## Monitoring and review
+
+Execution pages load an initial execution snapshot with HTTP, then switch to an authenticated SSE connection for active runs. A FastAPI process shares one Temporal snapshot poller per execution and owner. Reconnection receives a fresh full snapshot. The console discards duplicate or out-of-order events within a stream generation and falls back to polling while disconnected. Temporal remains authoritative.
+
+Use **Load activity history** to inspect available attempts, recorded inputs and outputs, latency, and errors. History reads are capped at 1,500 events with an 8 KiB ceiling per decoded activity payload. Running retries can appear when Temporal lists a pending attempt with a prior failure. Resource totals come from the execution budget ledger and cover executions started with budgets. Estimated provider cost reflects the configured rates and retained reservations.
+
+The approval inbox uses the existing version-bound decision API. A response from FastAPI confirms the decision. The reviewer can submit permitted edits or reject the request. Owner-only cancellation uses Temporal cooperative cancellation, and registered compensation still runs where applicable.
+
+## Verification
+
+```bash
+# Frontend
+cd frontend
+npm ci
+npm run check
+npm test
+npx playwright install chromium
+npm run e2e
+npm run build
+
+# Backend, from the repository root with disposable PostgreSQL running
+pytest -q tests/test_frontend_contracts.py tests/test_execution_control.py
+pytest -q
+```
+
+Set `CHROME_PATH` to an installed Chrome executable to run Playwright with that browser. Browser tests use a local stub API and exercise the actual Next.js session and proxy routes. Backend integration tests run against disposable PostgreSQL and local Temporal. SSE sharing and console sessions are per process. The console uses loopback development identities and mocked outbound email.

@@ -13,6 +13,32 @@ from app.registry.graph import AnyDefinition
 WORKFLOW_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$"
 
 
+class CanvasPosition(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    x: float = Field(ge=-100000, le=100000)
+    y: float = Field(ge=-100000, le=100000)
+
+
+class CanvasEdgeLayout(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str = Field(max_length=63)
+    target: str = Field(max_length=63)
+    condition: dict[str, Any] | None = None
+
+
+class CanvasLayout(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    positions: dict[str, CanvasPosition] = Field(default_factory=dict, max_length=75)
+    conditions: dict[str, dict[str, Any]] = Field(default_factory=dict, max_length=25)
+    edges: list[CanvasEdgeLayout] | None = Field(default=None, max_length=300)
+    node_guards: dict[str, dict[str, Any] | None] = Field(
+        default_factory=dict, max_length=50
+    )
+
+
 class WorkflowCreate(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -34,6 +60,7 @@ class WorkflowCreate(BaseModel):
     definition: AnyDefinition = Field(
         description="A step list ('steps') or, since Module 2.2, a graph ('nodes')."
     )
+    layout: CanvasLayout | None = None
     shared: bool = Field(
         default=False,
         description="Let other owners reference this version as a child workflow.",
@@ -65,6 +92,7 @@ class WorkflowOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     # ---- Module 2.2 (additive) ----
+    layout: CanvasLayout | None = None
     owner: str = "local"
     shared: bool = False
 

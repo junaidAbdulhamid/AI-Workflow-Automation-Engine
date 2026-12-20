@@ -16,6 +16,7 @@ from starlette.responses import Response
 from app.api.errors import error_response, install_error_handlers
 from app.api.routes import activities, control, executions, workflows
 from app.db.session import create_engine, create_session_factory
+from app.services.execution_stream import SnapshotStreams
 from app.settings import AppSettings, get_settings
 from app.temporal.client import get_client
 
@@ -40,6 +41,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine(settings.database_url, echo=settings.database_echo)
         app.state.settings = settings
+        app.state.execution_streams = SnapshotStreams()
         app.state.session_factory = create_session_factory(engine)
         # Lazy: the API starts even if Temporal is down and answers 503s.
         app.state.temporal_client = await get_client(settings.temporal, lazy=True)

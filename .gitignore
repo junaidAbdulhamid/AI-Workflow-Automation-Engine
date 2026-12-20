@@ -225,3 +225,7 @@ __marimo__/
 # Temporal local dev server persistence
 temporal-dev.db
 temporal-dev.db-*
+
+# Frontend application source
+!frontend/lib/
+!frontend/lib/**

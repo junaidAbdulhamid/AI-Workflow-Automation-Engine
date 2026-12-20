@@ -59,6 +59,7 @@ async def create_workflow(
         definition=body.definition,
         owner=identity or owner,
         shared=body.shared,
+        layout=body.layout.model_dump() if body.layout else None,
         allowed_capabilities=settings.allowed_capabilities,
     )
     response.headers["Location"] = f"/workflows/{record.id}"
@@ -95,12 +96,14 @@ async def validate_workflow(
 @router.get("", response_model=WorkflowList)
 async def list_workflows(
     session: SessionDep,
+    identity: IdentityDep,
     name: Annotated[str | None, Query(max_length=100)] = None,
+    search: Annotated[str | None, Query(max_length=100)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> WorkflowList:
     records, total = await workflow_service.list_workflows(
-        session, name=name, limit=limit, offset=offset
+        session, name=name, limit=limit, offset=offset, identity=identity, search=search
     )
     return WorkflowList(
         items=[WorkflowOut.model_validate(r, from_attributes=True) for r in records],
@@ -111,8 +114,12 @@ async def list_workflows(
 
 
 @router.get("/{workflow_id}", response_model=WorkflowOut)
-async def get_workflow(workflow_id: uuid.UUID, session: SessionDep) -> WorkflowOut:
-    record = await workflow_service.get_workflow(session, workflow_id)
+async def get_workflow(
+    workflow_id: uuid.UUID, session: SessionDep, identity: IdentityDep
+) -> WorkflowOut:
+    record = await workflow_service.get_workflow(
+        session, workflow_id, identity=identity
+    )
     return WorkflowOut.model_validate(record, from_attributes=True)
 
 

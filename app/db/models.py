@@ -68,6 +68,7 @@ class WorkflowRecord(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     definition: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    layout: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # Module 2.2: who may reference this version as a child workflow (the
     # owner, or anyone if shared). Set from the X-Owner header; not real
     # authentication (the API has none yet).

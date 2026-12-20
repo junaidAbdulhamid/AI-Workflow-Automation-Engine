@@ -148,6 +148,7 @@ async def create_workflow(
     definition: WorkflowDefinition | GraphDefinition,
     owner: str = DEFAULT_OWNER,
     shared: bool = False,
+    layout: dict | None = None,
     allowed_capabilities: frozenset[str] | None = None,
 ) -> WorkflowRecord:
     """Persist a new immutable version (n+1) of the named workflow."""
@@ -168,6 +169,7 @@ async def create_workflow(
             definition=definition.model_dump(mode="json"),
             owner=owner,
             shared=shared,
+            layout=layout,
         )
         session.add(record)
         try:
@@ -184,10 +186,24 @@ async def create_workflow(
 
 
 async def list_workflows(
-    session: AsyncSession, *, name: str | None, limit: int, offset: int
+    session: AsyncSession,
+    *,
+    name: str | None,
+    limit: int,
+    offset: int,
+    identity: str | None = None,
+    search: str | None = None,
 ) -> tuple[Sequence[WorkflowRecord], int]:
     query = select(WorkflowRecord)
     count = select(func.count()).select_from(WorkflowRecord)
+    if identity is not None:
+        visibility = (WorkflowRecord.owner == identity) | WorkflowRecord.shared
+        query = query.where(visibility)
+        count = count.where(visibility)
+    if search:
+        match = WorkflowRecord.name.icontains(search, autoescape=True)
+        query = query.where(match)
+        count = count.where(match)
     if name is not None:
         query = query.where(WorkflowRecord.name == name)
         count = count.where(WorkflowRecord.name == name)
@@ -199,8 +215,12 @@ async def list_workflows(
     return rows.all(), (await session.scalar(count)) or 0
 
 
-async def get_workflow(session: AsyncSession, workflow_id: uuid.UUID) -> WorkflowRecord:
+async def get_workflow(
+    session: AsyncSession, workflow_id: uuid.UUID, *, identity: str | None = None
+) -> WorkflowRecord:
     record = await session.get(WorkflowRecord, workflow_id)
-    if record is None:
+    if record is None or (
+        identity is not None and record.owner != identity and not record.shared
+    ):
         raise NotFoundError(f"Workflow {workflow_id} not found")
     return record

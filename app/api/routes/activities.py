@@ -6,8 +6,14 @@ from datetime import timedelta
 
 from fastapi import APIRouter
 
+from app.api.deps import SettingsDep
+from app.api.identity import IdentityDep
 from app.api.schemas import ActivityList, ActivityOut
-from app.registry.activities import ACTIVITY_REGISTRY, ACTIVITY_VERSIONS
+from app.registry.activities import (
+    ACTIVITY_REGISTRY,
+    ACTIVITY_VERSIONS,
+    side_effects_allowed,
+)
 
 router = APIRouter(prefix="/activities", tags=["activities"])
 
@@ -17,10 +23,18 @@ def _seconds(value: timedelta | None) -> float | None:
 
 
 @router.get("", response_model=ActivityList)
-async def list_activities() -> ActivityList:
+async def list_activities(settings: SettingsDep, identity: IdentityDep) -> ActivityList:
     """Every registered activity version with its schemas and policies."""
     items = []
     for (name, version), act in sorted(ACTIVITY_VERSIONS.items()):
+        if identity is not None and (
+            not side_effects_allowed(act)
+            or (
+                settings.allowed_capabilities is not None
+                and not act.permissions <= settings.allowed_capabilities
+            )
+        ):
+            continue
         items.append(
             ActivityOut(
                 name=name,

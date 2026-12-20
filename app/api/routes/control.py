@@ -25,6 +25,11 @@ from app.workflows.graph_workflow import GraphWorkflow
 router = APIRouter(tags=["execution control"])
 
 
+@router.get("/identity")
+async def get_identity(identity: RequiredIdentityDep) -> dict[str, str]:
+    return {"identity": identity}
+
+
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -114,7 +119,11 @@ async def approval_state(
         if state["node_id"] == node_id and visible(state, identity):
             await project_approval(session, state)
             await session.commit()
-            return handle, state
+            return handle, {
+                **state,
+                "workflow_name": snapshot["workflow_name"],
+                "workflow_version": snapshot["workflow_version"],
+            }
     raise HTTPException(404, "Approval not found")
 
 
@@ -244,7 +253,14 @@ async def decide_approval(
         raise temporal_error(err) from None
     await project_approval(session, data)
     await session.commit()
-    return public(data, branch)
+    return public(
+        {
+            **data,
+            "workflow_name": previous["workflow_name"],
+            "workflow_version": previous["workflow_version"],
+        },
+        branch,
+    )
 
 
 @router.post("/executions/{execution_id}/cancel", status_code=202)
