@@ -16,6 +16,8 @@ from starlette.responses import Response
 from app.api.errors import error_response, install_error_handlers
 from app.api.routes import activities, control, executions, workflows
 from app.db.session import create_engine, create_session_factory
+from app.observability.http import observe_request
+from app.observability.runtime import enabled
 from app.services.execution_stream import SnapshotStreams
 from app.settings import AppSettings, get_settings
 from app.temporal.client import get_client
@@ -58,6 +60,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     install_error_handlers(app)
+    if enabled():
+        app.middleware("http")(observe_request)
 
     @app.middleware("http")
     async def local_only_and_size_limit(request: Request, call_next) -> Response:

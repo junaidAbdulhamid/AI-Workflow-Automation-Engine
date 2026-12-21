@@ -26,6 +26,7 @@ from app.integrations.types import (
     SearchResult,
     clip,
 )
+from app.observability.runtime import measured
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 MAX_QUERY_CHARS = 400
@@ -72,6 +73,7 @@ class TavilySearch:
         self._timeout = httpx.Timeout(settings.search_timeout_seconds, connect=5.0)
         self._transport = transport
 
+    @measured("search.tavily.query")
     async def search(self, query: str, max_results: int) -> SearchResponse:
         try:
             async with httpx.AsyncClient(
@@ -164,6 +166,7 @@ class MockSearch:
 
     name = "mock"
 
+    @measured("search.mock.query")
     async def search(self, query: str, max_results: int) -> SearchResponse:
         digest = hashlib.sha256(query.lower().encode()).hexdigest()[:8]
         subject = query.split(" ")[0] if query else "topic"

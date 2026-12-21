@@ -34,6 +34,7 @@ from pydantic import BaseModel, ValidationError
 from app.integrations import errors as e
 from app.integrations.errors import IntegrationError, parse_retry_after
 from app.integrations.settings import AISettings
+from app.observability.runtime import count, measured
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ class OpenAIProvider:
             http_client=self._http_client,
         )
 
+    @measured("llm.openai.generate")
     async def generate(
         self,
         *,
@@ -161,6 +163,9 @@ class OpenAIProvider:
                 retryable=True,
             )
         usage = completion.usage
+        if usage is not None:
+            count("engine_llm_tokens", {"direction": "input"}, usage.prompt_tokens)
+            count("engine_llm_tokens", {"direction": "output"}, usage.completion_tokens)
         return LLMResult(
             output=message.parsed,
             model=completion.model or model_name,
@@ -257,6 +262,7 @@ class MockLLMProvider:
         self._failures = dict(failures or {})
         self.calls: list[str] = []
 
+    @measured("llm.mock.generate")
     async def generate(
         self,
         *,

@@ -1,0 +1,334 @@
+{
+  "uid": "workflow-engine",
+  "title": "Workflow Engine \u2014 Operations",
+  "schemaVersion": 39,
+  "refresh": "15s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Collector scrape health",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "up{job=\"workflow-otel\"}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "API request rate by status",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (status_class) (rate(engine_http_requests_total[5m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Closed workflow outcomes",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (workflow_type,outcome) (rate(engine_workflow_outcomes_total[5m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Evaluated task success",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (slice,task_success) (increase(engine_evaluation_cases_total[30m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Logical activity failures",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (activity,outcome) (rate(engine_logical_activity_outcomes_total{outcome!=\"completed\"}[5m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Attempt retries and recoveries",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(engine_activity_retries_total[5m]))",
+          "refId": "A",
+          "legendFormat": "retried"
+        },
+        {
+          "expr": "sum(rate(engine_activity_recovered_total[5m]))",
+          "refId": "B",
+          "legendFormat": "recovered"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Worker saturation \u00b7 SDK activity slots used",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(temporal_worker_task_slots_used)",
+          "refId": "A",
+          "legendFormat": "slots used"
+        },
+        {
+          "expr": "sum(temporal_worker_task_slots_available)",
+          "refId": "B",
+          "legendFormat": "slots available"
+        },
+        {
+          "expr": "sum(engine_worker_active_activities)",
+          "refId": "C",
+          "legendFormat": "active attempts"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Activity schedule-to-start P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_activity_queue_latency_seconds_bucket[5m])))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Workflow, processing, and approval P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_workflow_duration_seconds_bucket[5m])))",
+          "refId": "A",
+          "legendFormat": "workflow lifetime"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_workflow_history_processing_seconds_bucket[5m])))",
+          "refId": "B",
+          "legendFormat": "recorded activity processing"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_approval_wait_seconds_bucket[5m])))",
+          "refId": "C",
+          "legendFormat": "approval wait"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "LangGraph research latency P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_operation_duration_seconds_bucket{operation=\"langgraph.research\"}[5m])))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Provider-reported tokens",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (direction) (increase(engine_llm_tokens_total[30m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Estimated provider cost reserved \u00b7 micro USD",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(engine_llm_estimated_cost_reserved_micros_total[30m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Budget violations",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (boundary) (increase(engine_budget_violations_total[30m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Database latency P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "workflow-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_db_duration_seconds_bucket[5m])))",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

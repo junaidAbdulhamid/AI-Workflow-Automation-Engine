@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from app.activities.budget import ActivityBudget
 from app.integrations.llm import DATA_NOTICE, LLMProvider, LLMResult
+from app.observability.runtime import count
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -57,6 +58,10 @@ class BudgetedLLMProvider:
             llm_tokens=input_estimate + self._output_limit,
             estimated_cost_micros=self._cost(input_estimate, self._output_limit),
         )
+        count(
+            "engine_llm_estimated_cost_reserved_micros",
+            value=self._cost(input_estimate, self._output_limit),
+        )
         result = await self._provider.generate(
             task=task,
             instructions=instructions,
@@ -65,6 +70,10 @@ class BudgetedLLMProvider:
             model=model,
         )
         if result.input_tokens or result.output_tokens:
+            count(
+                "engine_llm_estimated_cost_reported_micros",
+                value=self._cost(result.input_tokens, result.output_tokens),
+            )
             await self._budget.reconcile(
                 reserved,
                 llm_tokens=result.input_tokens + result.output_tokens,

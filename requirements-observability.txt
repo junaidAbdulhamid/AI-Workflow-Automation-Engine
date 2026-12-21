@@ -1,0 +1,4 @@
+# Optional Module 3.2 telemetry and local load testing.
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.1
+locust==2.48.0

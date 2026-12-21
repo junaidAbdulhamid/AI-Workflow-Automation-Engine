@@ -1494,3 +1494,120 @@ pytest -q
 ```
 
 Set `CHROME_PATH` to an installed Chrome executable to run Playwright with that browser. Browser tests use a local stub API and exercise the actual Next.js session and proxy routes. Backend integration tests run against disposable PostgreSQL and local Temporal. SSE sharing and console sessions are per process. The console uses loopback development identities and mocked outbound email.
+
+---
+
+# Module 3.2: Evaluation and observability
+
+The golden dataset runs synthetic definitions through Temporal and checks workflow history, outputs, and safety invariants. Test-only fault scenarios reuse the same worker, approval, and budget paths as ordinary executions. The telemetry profile provides operational traces and metrics independently of the evaluation runner.
+
+```mermaid
+flowchart LR
+    Golden["Versioned golden dataset"] --> Eval["Evaluation runner and release gates"]
+    Eval --> Workers["Temporal workers and test-only fault harness"]
+    Eval --> Report["Per-case and slice reports"]
+    API["FastAPI"] --> Temporal
+    Temporal --> Workers
+    API -->|"OTLP traces and metrics"| Collector["OpenTelemetry Collector"]
+    Workers -->|"OTLP traces and metrics"| Collector
+    Temporal -->|"Closed execution history"| Observer["Closed-run observer"]
+    DB[("PostgreSQL approval and budget records")] --> Observer
+    Observer --> Collector
+    Collector --> Jaeger
+    Collector --> Prometheus
+    Prometheus --> Grafana
+```
+
+## Golden evaluations and release gates
+
+Use a disposable PostgreSQL database as described in the testing setup. The evaluation CLI launches the same local Temporal integration fixtures used by the backend suite. Store the approved baseline report as a reviewed CI artifact.
+
+```bash
+python -m evaluation.runner --version local-reference --output /tmp/workflow-baseline.json
+python -m evaluation.runner --version candidate --output /tmp/workflow-candidate.json \
+  --baseline /tmp/workflow-baseline.json --max-quality-drop 0.05 --min-quality-pairs 12
+python -m evaluation.runner --version candidate --slice cancellation --slice budget_enforcement \
+  --output /tmp/workflow-safety.json
+```
+
+The dataset in `evaluation/golden_v1.json` includes definitions, synthetic inputs, output expectations, and dependency invariants. Some safety cases reference existing integration fixtures for complex sequences such as a child fan-out, an acknowledged approval after restart, an ambiguous send acknowledgement, and recovery after a process kill. Each report includes the dataset version and digest, candidate identifier, per-case checks, infrastructure completion, task success, and slice aggregates. A completed run can fail its output or safety criteria. Skipped or missing required tests fail the gate.
+
+The agent rubric checks required and forbidden concepts, supporting evidence, and citation references. It is a reproducible quality probe for this corpus. It does not estimate general agent quality. Paired comparisons use a seeded percentile bootstrap over the same case IDs and require the configured minimum pair count. A confidence interval crossing the permitted regression threshold is inconclusive and fails the gate. Repeated mock tasks share patterns, so the interval describes this evaluation set.
+
+To opt into evaluating a live provider, start a separate engine configured for the provider you intend to evaluate. Keep any other providers mocked unless you intend to call them. Supply a development token through `EVAL_ENGINE_TOKEN`, then use `--live --slice agent_quality --max-tokens N --max-cost-micros N` with the evaluation command. The runner accepts loopback URLs and splits the total configured limits across synthetic cases. Time, tool, and iteration limits also apply. Estimated cost follows the configured ledger rates and can differ from provider billing.
+
+## Controlled failure testing and replay
+
+```bash
+pytest -q tests/test_evaluation_faults.py tests/test_graph_crash_recovery.py
+pytest -q tests/test_replay_compat.py tests/test_observability.py
+```
+
+The fault tests replace providers only inside their test processes. Rate limits, provider timeouts, invalid credentials, and malformed agent output are simulated provider outcomes. The PostgreSQL scenario attempts a real connection to a dedicated non-listening port. It leaves the running database available to other users. The graph crash test starts a separate worker process, waits for persisted heartbeats, kills the process, and verifies checkpoint recovery with a replacement worker. Approval expiration, duplicate starts, lost acknowledgements, cancellation during parallel work, and ledger exhaustion use the ordinary Temporal integration paths. The product has no fault-injection configuration or endpoint. The replay suite checks historical workflow recordings and verifies tracing produces no new spans during replay.
+
+## Start the local observability profile
+
+```bash
+pip install -r requirements-observability.txt
+docker compose --profile observability up -d
+export WORKFLOW_TELEMETRY=true
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
+export OTEL_EXPORTER_OTLP_INSECURE=true
+```
+
+Set a distinct `OTEL_SERVICE_NAME` when starting the API, worker, and closed-run observer. For Compose worker pools, set `WORKFLOW_TELEMETRY=true` before rebuilding with `docker compose --profile workers --profile observability up -d --build`.
+
+```bash
+OTEL_SERVICE_NAME=workflow-observer python -m scripts.observe_closed_workflows \
+  --state /tmp/workflow-observer.sqlite --interval 15 --lookback 3600
+```
+
+Run one observer per Temporal namespace and keep its cursor file on persistent local storage. It deduplicates terminal run IDs while rescanning a rolling visibility window. Runs outside the window and histories past Temporal retention are unavailable. The observer emits metrics after reading terminal state. Delivery to the collector and saving the cursor are separate operations, so a crash between them can affect counts.
+
+| Local address | Purpose |
+| --- | --- |
+| `http://127.0.0.1:3001` | Grafana, provisioned Workflow Engine dashboard |
+| `http://127.0.0.1:9090` | Prometheus queries and scrape status |
+| `http://127.0.0.1:16686` | Jaeger trace search |
+
+Metrics use bounded route templates, registered activity and workflow types, and outcome categories. Execution, run, and activity IDs appear in trace or log metadata. OTLP export discards free-form exception events, descriptions, and attributes outside a predefined list. Database spans omit SQL, arguments, and DSNs. JSON logging emits event and correlation metadata. Provider request bodies and responses are excluded.
+
+| Metric family | Interpretation |
+| --- | --- |
+| `engine_http_*` | FastAPI request outcomes and time to response start by route template |
+| `engine_activity_attempts`, `engine_activity_retries`, `engine_activity_recovered` | Observed worker attempts, started retries, and successful retried attempts |
+| `engine_logical_activity_outcomes`, `engine_workflow_outcomes` | Terminal outcomes read from Temporal histories |
+| `engine_workflow_duration`, `engine_workflow_history_processing`, `engine_approval_wait` | Total lifetime, union of history-visible activity spans, and observed waits per approval |
+| `engine_budget_active_elapsed` | Ledger-recorded elapsed active time for budgeted root runs |
+| `engine_activity_queue_latency`, `engine_worker_active_activities` | Schedule-to-start estimate and observed concurrent activity attempts |
+| `engine_operation_*`, `engine_db_duration` | Agent, provider, and database timing |
+| `engine_llm_tokens`, `engine_llm_estimated_cost_*`, `engine_budget_violations` | Reported provider tokens, reserved and reported estimated cost, and observed budget breaches |
+| `engine_evaluation_cases` | Task success for evaluated cases, tagged by slice and provider mode |
+
+Temporal history usually retains only the final activity attempt's start and terminal event. History-derived processing time can undercount earlier attempts and excludes approval time. It is reported separately from the budget ledger's active-time measurement. A worker killed mid-attempt can disappear before emitting an attempt-end metric. Prometheus counters represent observed events and reset with the producing process. Empty dashboard panels indicate absent observations.
+
+## Benchmarks
+
+Use a disposable local environment and mock providers. Record the stack versions, machine, user and worker concurrency, configured delays, and whether telemetry was enabled with every run.
+
+```bash
+python -m benchmarks.temporal_throughput --runs 60 --concurrency 12 --slots 6 --delay-ms 15 \
+  --output /tmp/workflow-temporal-benchmark.json
+locust -f benchmarks/locustfile.py --headless --host http://127.0.0.1:8000 \
+  -u 3 -r 3 -t 15s --csv /tmp/workflow-locust
+```
+
+The Temporal benchmark uses its own in-memory dev server and a fixed-delay synthetic activity. It records acceptance, activity queue, workflow, and end-to-end P50/P95/P99, throughput, errors, peak activity-slot use, and client/worker process peak RSS. The Locust workload provisions only the built-in synthetic pipeline and measures HTTP startup acceptance and history reads. It uses `EVAL_ENGINE_TOKEN` for loopback authentication. Its HTTP percentile files measure request latency, while Temporal run completion is measured separately. Short local runs establish that the measurement paths work and are sensitive to local scheduling and warm-up.
+
+### Local smoke measurements
+
+On macOS arm64 with Python 3.12.14 and Temporal Server 1.32.2, the synthetic Temporal run completed 60 of 60 workflows with 12 concurrent submissions, six activity slots, and a 15 ms synthetic delay. It observed 59.58 completed workflows per second and reached six active slots. The Locust run used three users against local FastAPI, Temporal, and disposable PostgreSQL. It observed 40 accepted starts and zero HTTP failures across 56 measured requests.
+
+| Measurement | P50 (ms) | P95 (ms) | P99 (ms) |
+| --- | ---: | ---: | ---: |
+| Locust execution acceptance | 17 | 42 | 59 |
+| Temporal start acceptance | 4.22 | 8.48 | 9.10 |
+| Temporal activity queue wait | 44.82 | 51.64 | 62.60 |
+| Temporal end-to-end execution | 148.37 | 299.82 | 350.13 |
+
+These were short, local smoke runs with synthetic activities. Use them to verify measurement plumbing. Establish deployment-specific baselines before setting SLOs or release thresholds.

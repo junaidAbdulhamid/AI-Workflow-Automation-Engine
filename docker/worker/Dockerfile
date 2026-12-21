@@ -7,8 +7,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /srv
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+ARG WITH_OBSERVABILITY=false
+COPY requirements.txt requirements-observability.txt ./
+RUN pip install --no-cache-dir -r requirements.txt \
+    && if [ "$WITH_OBSERVABILITY" = "true" ]; then pip install --no-cache-dir -r requirements-observability.txt; fi
 
 COPY app ./app
 

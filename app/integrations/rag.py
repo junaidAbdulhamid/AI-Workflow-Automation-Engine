@@ -28,6 +28,7 @@ from app.integrations import errors as e
 from app.integrations.errors import IntegrationError, parse_retry_after
 from app.integrations.settings import AISettings
 from app.integrations.types import RAGAnswer, RAGCitation
+from app.observability.runtime import enabled, measured
 
 MAX_QUESTION_CHARS = 2000
 MAX_ANSWER_CHARS = 8000
@@ -71,10 +72,15 @@ class HttpRAGClient:
         self._timeout = httpx.Timeout(settings.rag_timeout_seconds, connect=5.0)
         self._transport = transport
 
+    @measured("rag.http.query")
     async def query(self, question: str) -> RAGAnswer:
         headers = {"Accept": "application/json"}
         if self._token is not None:
             headers["Authorization"] = f"Bearer {self._token.get_secret_value()}"
+        if enabled():
+            from opentelemetry.propagate import inject
+
+            inject(headers)
         try:
             async with httpx.AsyncClient(
                 base_url=self._base_url,
@@ -170,6 +176,7 @@ class MockRAGClient:
 
     name = "mock"
 
+    @measured("rag.mock.query")
     async def query(self, question: str) -> RAGAnswer:
         return RAGAnswer(
             question=question,

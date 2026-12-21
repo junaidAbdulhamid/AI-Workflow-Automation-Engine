@@ -40,6 +40,7 @@ from app.activities.research import (
 )
 from app.config import TemporalSettings
 from app.integrations.settings import get_ai_settings
+from app.observability.temporal import worker_interceptors
 from app.registry.activities import runtime_config_problems, worker_activities
 from app.registry.routing import (
     POOL_ORCHESTRATION,
@@ -77,7 +78,7 @@ def build_worker(client: Client, task_queue: str) -> Worker:
             *worker_activities(),
         ],
         graceful_shutdown_timeout=GRACEFUL_SHUTDOWN,
-        interceptors=[BudgetInterceptor()],
+        interceptors=[*worker_interceptors(), BudgetInterceptor()],
     )
 
 
@@ -111,7 +112,7 @@ def build_pool_workers(
             workflows=entry["workflows"],
             activities=entry["activities"],
             graceful_shutdown_timeout=GRACEFUL_SHUTDOWN,
-            interceptors=[BudgetInterceptor()],
+            interceptors=[*worker_interceptors(), BudgetInterceptor()],
         )
         for queue, entry in pool_plan(routes, pools).items()
     ]

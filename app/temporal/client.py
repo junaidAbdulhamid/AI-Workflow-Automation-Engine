@@ -5,6 +5,7 @@ from __future__ import annotations
 from temporalio.client import Client
 
 from app.config import TemporalSettings
+from app.observability.temporal import temporal_options
 
 
 async def get_client(
@@ -17,5 +18,5 @@ async def get_client(
     """
     settings = settings or TemporalSettings.from_env()
     return await Client.connect(
-        settings.address, namespace=settings.namespace, lazy=lazy
+        settings.address, namespace=settings.namespace, lazy=lazy, **temporal_options()
     )

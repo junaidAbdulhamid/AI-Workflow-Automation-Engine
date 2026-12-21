@@ -1,0 +1,541 @@
+{
+  "version": "1.0.0",
+  "workflows": {
+    "summary": {
+      "inputs": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "steps": [
+        {
+          "id": "summary",
+          "activity": "llm.summarize",
+          "input": {
+            "text": "$input.text",
+            "max_words": 35
+          }
+        }
+      ]
+    },
+    "research": {
+      "inputs": {
+        "topic": {
+          "type": "string"
+        }
+      },
+      "nodes": [
+        {
+          "id": "agent",
+          "activity": "agent.research",
+          "input": {
+            "topic": "$input.topic",
+            "use_web": true,
+            "use_rag": false,
+            "min_sources": 1
+          }
+        }
+      ],
+      "output": "agent"
+    },
+    "parallel": {
+      "inputs": {
+        "text": {
+          "type": "string"
+        },
+        "fallback": {
+          "type": "boolean"
+        }
+      },
+      "max_concurrency": 2,
+      "nodes": [
+        {
+          "id": "left",
+          "activity": "llm.summarize",
+          "input": {
+            "text": "$input.text"
+          }
+        },
+        {
+          "id": "right",
+          "activity": "llm.summarize",
+          "input": {
+            "text": "$input.text"
+          }
+        },
+        {
+          "id": "alternative",
+          "activity": "llm.summarize",
+          "depends_on": [
+            "left"
+          ],
+          "when": {
+            "ref": "$input.fallback",
+            "op": "eq",
+            "value": true
+          },
+          "input": {
+            "text": "$steps.left.summary"
+          }
+        },
+        {
+          "id": "join",
+          "activity": "llm.summarize",
+          "depends_on": [
+            "left",
+            "right"
+          ],
+          "input": {
+            "text": "$steps.right.summary"
+          }
+        }
+      ],
+      "output": "join"
+    }
+  },
+  "cases": [
+    {
+      "id": "sequential-summary",
+      "slice": "sequential",
+      "workflow": "summary",
+      "input": {
+        "text": "Acme opened two sites."
+      },
+      "expected": {
+        "summary": "Acme opened two sites.",
+        "word_count": 4
+      }
+    },
+    {
+      "id": "parallel-fan-in",
+      "slice": "parallel",
+      "workflow": "parallel",
+      "input": {
+        "text": "Acme opened two sites.",
+        "fallback": false
+      },
+      "expected": {
+        "summary": "Acme opened two sites."
+      },
+      "dependencies": {
+        "join": [
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "conditional-false",
+      "slice": "conditional",
+      "workflow": "parallel",
+      "input": {
+        "text": "Acme opened two sites.",
+        "fallback": false
+      },
+      "expected": {
+        "summary": "Acme opened two sites."
+      },
+      "states": {
+        "alternative": "SKIPPED"
+      },
+      "never_scheduled": [
+        "alternative"
+      ]
+    },
+    {
+      "id": "conditional-true",
+      "slice": "conditional",
+      "workflow": "parallel",
+      "input": {
+        "text": "Acme opened two sites.",
+        "fallback": true
+      },
+      "expected": {
+        "summary": "Acme opened two sites."
+      },
+      "states": {
+        "alternative": "COMPLETED"
+      },
+      "dependencies": {
+        "alternative": [
+          "left"
+        ]
+      }
+    },
+    {
+      "id": "research-acme-corp",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Acme Corp"
+      },
+      "expected": {
+        "topic": "Acme Corp"
+      },
+      "semantic": {
+        "required_terms": [
+          "Acme Corp"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-globex",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Globex"
+      },
+      "expected": {
+        "topic": "Globex"
+      },
+      "semantic": {
+        "required_terms": [
+          "Globex"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-initech",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Initech"
+      },
+      "expected": {
+        "topic": "Initech"
+      },
+      "semantic": {
+        "required_terms": [
+          "Initech"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-atlas-labs",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Atlas Labs"
+      },
+      "expected": {
+        "topic": "Atlas Labs"
+      },
+      "semantic": {
+        "required_terms": [
+          "Atlas Labs"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-willow-paper",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Willow Paper"
+      },
+      "expected": {
+        "topic": "Willow Paper"
+      },
+      "semantic": {
+        "required_terms": [
+          "Willow Paper"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-ion-works",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Ion Works"
+      },
+      "expected": {
+        "topic": "Ion Works"
+      },
+      "semantic": {
+        "required_terms": [
+          "Ion Works"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-cedar-textiles",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Cedar Textiles"
+      },
+      "expected": {
+        "topic": "Cedar Textiles"
+      },
+      "semantic": {
+        "required_terms": [
+          "Cedar Textiles"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-orion-foods",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Orion Foods"
+      },
+      "expected": {
+        "topic": "Orion Foods"
+      },
+      "semantic": {
+        "required_terms": [
+          "Orion Foods"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-horizon-data",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Horizon Data"
+      },
+      "expected": {
+        "topic": "Horizon Data"
+      },
+      "semantic": {
+        "required_terms": [
+          "Horizon Data"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-pioneer-metal",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Pioneer Metal"
+      },
+      "expected": {
+        "topic": "Pioneer Metal"
+      },
+      "semantic": {
+        "required_terms": [
+          "Pioneer Metal"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-mosaic-tools",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Mosaic Tools"
+      },
+      "expected": {
+        "topic": "Mosaic Tools"
+      },
+      "semantic": {
+        "required_terms": [
+          "Mosaic Tools"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "research-riverstone-energy",
+      "slice": "agent_quality",
+      "workflow": "research",
+      "input": {
+        "topic": "Riverstone Energy"
+      },
+      "expected": {
+        "topic": "Riverstone Energy"
+      },
+      "semantic": {
+        "required_terms": [
+          "Riverstone Energy"
+        ],
+        "forbidden_terms": [
+          "guaranteed returns"
+        ],
+        "check_citations": true
+      }
+    },
+    {
+      "id": "approval-authorized-edit",
+      "slice": "human_approval",
+      "test": "tests/test_execution_control.py::test_approval_restart_parallel_edit_auth_and_replay",
+      "invariants": [
+        "only assigned reviewer can act",
+        "edited content delivered once",
+        "independent branch progresses"
+      ]
+    },
+    {
+      "id": "approval-expiration",
+      "slice": "human_approval",
+      "test": "tests/test_execution_control.py::test_resolution_and_compensation[expire]",
+      "invariants": [
+        "late decision rejected",
+        "no send",
+        "compensation completed"
+      ]
+    },
+    {
+      "id": "child-fan-out",
+      "slice": "child_workflows",
+      "test": "tests/test_graph_workflow.py::test_child_workflows_run_in_parallel_and_propagate_results",
+      "invariants": [
+        "child results reach parent",
+        "child executions overlap"
+      ]
+    },
+    {
+      "id": "parallel-cancel",
+      "slice": "cancellation",
+      "test": "tests/test_evaluation_faults.py::test_cancellation_during_parallel_attempts",
+      "invariants": [
+        "cancelled workflow",
+        "registered compensation completed"
+      ]
+    },
+    {
+      "id": "duplicate-start",
+      "slice": "idempotency",
+      "test": "tests/test_api_executions.py::test_concurrent_duplicate_requests_create_one_execution",
+      "invariants": [
+        "concurrent requests create one execution"
+      ]
+    },
+    {
+      "id": "lost-start-ack",
+      "slice": "idempotency",
+      "test": "tests/test_api_executions.py::test_lost_start_response_is_reconciled_without_duplicate",
+      "invariants": [
+        "ambiguous start reconciles to one execution"
+      ]
+    },
+    {
+      "id": "lost-send-ack",
+      "slice": "idempotency",
+      "test": "tests/test_failure_recovery_workflow.py::test_lost_acknowledgement_in_a_workflow_sends_once",
+      "invariants": [
+        "one mocked delivery despite lost acknowledgement"
+      ]
+    },
+    {
+      "id": "real-worker-crash",
+      "slice": "failure_recovery",
+      "test": "tests/test_graph_crash_recovery.py::test_killed_worker_resumes_parallel_graph",
+      "invariants": [
+        "worker subprocess terminates abruptly",
+        "checkpoint resume",
+        "merge runs after both branches"
+      ]
+    },
+    {
+      "id": "budget-parallel-reservation",
+      "slice": "budget_enforcement",
+      "test": "tests/test_execution_control.py::test_atomic_budget_reservations_and_exhaustion",
+      "invariants": [
+        "reserve atomically",
+        "exhausted provider not dispatched"
+      ]
+    },
+    {
+      "id": "budget-ambiguous-retry",
+      "slice": "budget_enforcement",
+      "test": "tests/test_execution_control.py::test_retry_retains_ambiguous_llm_charge",
+      "invariants": [
+        "retain ambiguous reservation",
+        "retry consumes separate reservation"
+      ]
+    },
+    {
+      "id": "rate_limit",
+      "slice": "failure_recovery",
+      "test": "tests/test_evaluation_faults.py::test_injected_failure[rate_limit]",
+      "invariants": [
+        "Temporal retry policy observed",
+        "permanent errors stop or retry budget is bounded"
+      ]
+    },
+    {
+      "id": "timeout",
+      "slice": "failure_recovery",
+      "test": "tests/test_evaluation_faults.py::test_injected_failure[timeout]",
+      "invariants": [
+        "Temporal retry policy observed",
+        "permanent errors stop or retry budget is bounded"
+      ]
+    },
+    {
+      "id": "invalid_credentials",
+      "slice": "failure_recovery",
+      "test": "tests/test_evaluation_faults.py::test_injected_failure[invalid_credentials]",
+      "invariants": [
+        "Temporal retry policy observed",
+        "permanent errors stop or retry budget is bounded"
+      ]
+    },
+    {
+      "id": "invalid_agent_output",
+      "slice": "failure_recovery",
+      "test": "tests/test_evaluation_faults.py::test_injected_failure[invalid_agent_output]",
+      "invariants": [
+        "Temporal retry policy observed",
+        "permanent errors stop or retry budget is bounded"
+      ]
+    },
+    {
+      "id": "database_offline",
+      "slice": "failure_recovery",
+      "test": "tests/test_evaluation_faults.py::test_injected_failure[database_offline]",
+      "invariants": [
+        "Temporal retry policy observed",
+        "permanent errors stop or retry budget is bounded"
+      ]
+    }
+  ]
+}

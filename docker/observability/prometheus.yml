@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 10s
+scrape_configs:
+  - job_name: workflow-otel
+    static_configs:
+      - targets: ["otel-collector:9464"]

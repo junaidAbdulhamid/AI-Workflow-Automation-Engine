@@ -49,6 +49,7 @@ from app.integrations.types import (
     SourceRef,
     clip,
 )
+from app.observability.runtime import measured
 from app.tools.registry import CompanyFacts, ToolExecutor
 
 StopReason = Literal["sufficient", "max_refinements", "tool_budget", "no_new_queries"]
@@ -177,6 +178,7 @@ class ResearchAgent:
         self.trace.append(node)
         self._progress(node)
 
+    @measured("langgraph.research")
     async def run(self, request: AgentRequest) -> AgentReport:
         initial: AgentState = {
             "request": request,
