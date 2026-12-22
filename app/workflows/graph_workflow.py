@@ -56,6 +56,7 @@ from temporalio.exceptions import (
 )
 
 with workflow.unsafe.imports_passed_through():
+    from app.services.recovery import digest
     from app.workflows.approval import (
         PROJECT_APPROVAL,
         approval_error,
@@ -110,6 +111,15 @@ with workflow.unsafe.imports_passed_through():
         NodeState,
     )
     from app.workflows.mapping import INPUT_MAPPING_ERROR, MappingResolutionError
+    from app.workflows.recovery_generation import RecoveryGenerationWorkflow
+    from app.workflows.version_headers import consumed_hashes, pinned_version
+
+# Configuration transitions (state-integrity Module 2). The handler only runs
+# when an ``apply_configuration`` Update arrives, so histories without one
+# replay unchanged; the marker guards future changes to the handler itself.
+CONFIGURATION_TRANSITION_PATCH = "configuration-transition-v1"
+LOAD_RECOVERY_OUTPUTS = "recovery.load_outputs.v1"
+RECOVERY_CONFLICT = "RecoveryConflict"
 
 _OK = "ok"
 _FAILED = "failed"
@@ -136,6 +146,20 @@ class GraphWorkflow:
         self._cancel_requested = False
         self._control_enabled = False
         self._closing = False
+        # Configuration transitions.
+        self._lineage = False
+        self._generation = 0
+        self._pin: tuple[str, int] | None = None
+        self._paused = False
+        self._wake = False
+        self._transition: dict[str, Any] | None = None
+        self._transition_task: asyncio.Future[Any] | None = None
+        self._applied: dict[str, dict[str, Any]] = {}
+        self._transitions: list[dict[str, Any]] = []
+        self._live_nodes: dict[str, NodeSnapshot] = {}
+        self._live_outputs: dict[str, dict[str, Any]] = {}
+        self._live_running: dict[str, asyncio.Task[None]] = {}
+        self._snapshot: GraphSnapshot | None = None
 
     # ------------------------------------------------------------- queries
 
@@ -145,6 +169,11 @@ class GraphWorkflow:
         return {
             "nodes": [asdict(s) for s in self._states.values()],
             "compensation": self._compensation,
+            "generation": self._generation,
+            "transitions": list(self._transitions),
+            "transition_in_progress": (
+                self._transition["operation_id"] if self._transition else None
+            ),
         }
 
     @workflow.query
@@ -241,6 +270,184 @@ class GraphWorkflow:
     @decide_approval.validator
     def validate_decision(self, request: dict[str, Any]) -> None:
         self._check_decision(request)
+
+    # ---------------------------------------------- configuration transitions
+
+    def _check_transition(
+        self, request: dict[str, Any], *, inflight: bool = False
+    ) -> None:
+        """Reject stale, concurrent or unsupported transitions (no side effects).
+
+        ``inflight``: re-check by the running handler itself after quiescing.
+        """
+
+        def conflict(message: str) -> ApplicationError:
+            return ApplicationError(message, type=RECOVERY_CONFLICT, non_retryable=True)
+
+        operation = request.get("operation_id")
+        if not isinstance(operation, str) or not operation:
+            raise conflict("A transition needs an operation_id")
+        if operation in self._applied and not inflight:
+            return  # duplicate request: answered from the recorded result
+        if not (self._lineage and self._control_enabled and self._snapshot):
+            raise conflict("This execution does not support configuration transitions")
+        if self._closing or self._cancel_requested:
+            raise conflict("Execution is closing")
+        if self._transition is not None and not inflight:
+            raise conflict(
+                f"Transition {self._transition['operation_id']} is in progress"
+            )
+        if request.get("expected_generation") != self._generation:
+            raise conflict(
+                f"Execution generation is {self._generation}, not "
+                f"{request.get('expected_generation')}; refresh the preview"
+            )
+        if any(state.status == FAILED for state in self._states.values()):
+            raise conflict("Failed nodes must be resolved before a transition")
+        target = request.get("target_snapshot") or {}
+        target_ids = [n.get("id") for n in target.get("nodes", [])]
+        if sorted(target_ids) != sorted(self._states):
+            raise conflict("The target version must keep the same node IDs")
+        snap = self._snapshot
+        assert snap is not None
+        if (
+            target.get("max_concurrency") != snap.max_concurrency
+            or target.get("failure_policy") != snap.failure_policy
+            or target.get("output_node") != snap.output_node
+        ):
+            raise conflict("The target version changes graph-level execution settings")
+        # An open approval shows content derived from its upstream outputs: it
+        # cannot stay open if any of its ancestors may change.
+        affected = set(request.get("affected") or [])
+        for node_id, state in self._states.items():
+            if state.status == WAITING_APPROVAL and self._ancestors(node_id) & affected:
+                raise conflict(
+                    f"Approval {node_id!r} is open and depends on changed nodes"
+                )
+
+    def _ancestors(self, node_id: str) -> set[str]:
+        found: set[str] = set()
+        pending = list(self._live_nodes[node_id].depends_on)
+        while pending:
+            key = pending.pop()
+            if key not in found:
+                found.add(key)
+                pending.extend(self._live_nodes[key].depends_on)
+        return found
+
+    def _busy(self) -> bool:
+        """Activity or child nodes still running (open approvals do not count)."""
+        return any(
+            self._live_nodes[key].kind != NODE_APPROVAL
+            and self._states[key].status == RUNNING
+            for key in self._live_running
+        )
+
+    @workflow.update
+    async def apply_configuration(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Move this running execution to another configuration version.
+
+        Quiesces the scheduler (in-flight activities finish under the current
+        generation), recovers the completed nodes in a child
+        ``RecoveryGenerationWorkflow`` (reuse what is still valid, recompute
+        the rest, publish atomically), adopts the published outputs, and
+        resumes: nodes that had not run yet now run on the target version.
+        """
+        workflow.patched(CONFIGURATION_TRANSITION_PATCH)
+        operation = request["operation_id"]
+        if operation in self._applied:
+            return self._applied[operation]
+        self._transition = request
+        self._paused = True
+        try:
+            await workflow.wait_condition(lambda: not self._busy() or self._closing)
+            self._check_transition(request, inflight=True)
+            scope = sorted(
+                key for key, state in self._states.items() if state.status == COMPLETED
+            )
+            self._transition_task = asyncio.ensure_future(
+                workflow.execute_child_workflow(
+                    RecoveryGenerationWorkflow.run,
+                    {**request["recovery"], "scope": scope},
+                    id=request["recovery_workflow_id"],
+                    parent_close_policy=workflow.ParentClosePolicy.REQUEST_CANCEL,
+                    cancellation_type=(
+                        workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED
+                    ),
+                )
+            )
+            try:
+                result = await self._transition_task
+            except ChildWorkflowError as err:
+                cause = err.cause
+                message = (
+                    cause.message if isinstance(cause, ApplicationError) else str(err)
+                )
+                self._transitions.append(
+                    {"operation_id": operation, "state": "FAILED", "error": message}
+                )
+                raise ApplicationError(
+                    message, type="RecoveryFailed", non_retryable=True
+                ) from None
+            decisions: dict[str, str] = result["decisions"]
+            recomputed = {
+                key: value["reference"]
+                for key, value in result["outputs"].items()
+                if decisions.get(key) == "RECOMPUTE"
+            }
+            payloads = (
+                await workflow.execute_activity(
+                    LOAD_RECOVERY_OUTPUTS,
+                    {
+                        "execution_id": request["recovery"]["execution_id"],
+                        "references": recomputed,
+                    },
+                    start_to_close_timeout=timedelta(seconds=30),
+                    result_type=dict,
+                )
+                if recomputed
+                else {}
+            )
+            self._adopt(request, result["generation"], decisions, payloads)
+            reply = {
+                "operation_id": operation,
+                "state": "COMPLETED",
+                "generation": result["generation"],
+                "decisions": decisions,
+            }
+            self._applied[operation] = reply
+            self._transitions.append(dict(reply))
+            return reply
+        finally:
+            self._transition = None
+            self._transition_task = None
+            self._paused = False
+            self._wake = True
+
+    @apply_configuration.validator
+    def validate_configuration(self, request: dict[str, Any]) -> None:
+        self._check_transition(request)
+
+    def _adopt(
+        self,
+        request: dict[str, Any],
+        generation: int,
+        decisions: dict[str, str],
+        payloads: dict[str, Any],
+    ) -> None:
+        target = GraphSnapshot.from_dict(request["target_snapshot"])
+        self._snapshot = target
+        for node in target.nodes:
+            self._live_nodes[node.id] = node
+            state = self._states[node.id]
+            if decisions.get(node.id) == "RECOMPUTE":
+                self._live_outputs[node.id] = payloads[node.id]
+                state.generation = generation
+            if state.status not in TERMINAL_STATES:
+                state.activity = node.step.activity if node.step else state.activity
+                state.task_queue = node.step.task_queue if node.step else None
+        self._generation = generation
+        self._pin = (request["recovery"]["target_version"], generation)
 
     async def _project_approval(self, record: dict[str, Any]) -> None:
         try:
@@ -346,6 +553,9 @@ class GraphWorkflow:
             )
         order = [n.id for n in snap.nodes]
         nodes = {n.id: n for n in snap.nodes}
+        self._lineage = input.capture_lineage
+        self._snapshot = snap
+        self._live_nodes = nodes
         for node in snap.nodes:
             self._states[node.id] = NodeState(
                 node_id=node.id,
@@ -374,6 +584,8 @@ class GraphWorkflow:
         undo: list[_Undo] = []
         outputs: dict[str, dict[str, Any]] = {}
         running: dict[str, asyncio.Task[None]] = {}
+        self._live_outputs = outputs
+        self._live_running = running
         failures: list[str] = []
         first_error: dict[str, str] | None = None
         aborting = False
@@ -391,12 +603,14 @@ class GraphWorkflow:
                     state.status, state.skip_reason = SKIPPED, SKIP_ABORTED
             for task in running.values():
                 task.cancel()
+            if self._transition_task is not None:
+                self._transition_task.cancel()
 
         while True:
             if self._cancel_requested and not cancelled:
                 cancelled = True
                 abort()
-            if not aborting:
+            if not aborting and not self._paused:
                 self._settle(snap, nodes, order, input.input, outputs)
                 for node_id in order:
                     if (
@@ -415,8 +629,12 @@ class GraphWorkflow:
                         continue
                     node = nodes[node_id]
                     try:
+                        consumed: set[str] = set()
                         node_input = resolve_graph_mapping(
-                            node.input_mapping, initial=input.input, outputs=outputs
+                            node.input_mapping,
+                            initial=input.input,
+                            outputs=outputs,
+                            consumed=consumed,
                         )
                     except MappingResolutionError as err:
                         # Nothing was started: a failure with no effect.
@@ -434,7 +652,20 @@ class GraphWorkflow:
                     self._seq += 1
                     self._states[node_id].status = RUNNING
                     self._states[node_id].started_seq = self._seq
-                    task = asyncio.create_task(self._run_node(input, node, node_input))
+                    # asyncio tasks inherit the context at creation, isolating parallel branches.
+                    token = consumed_hashes.set(
+                        {key: digest(outputs[key]) for key in sorted(consumed)}
+                        if input.capture_lineage
+                        else None
+                    )
+                    pin = pinned_version.set(self._pin)
+                    try:
+                        task = asyncio.create_task(
+                            self._run_node(input, node, node_input)
+                        )
+                    finally:
+                        pinned_version.reset(pin)
+                        consumed_hashes.reset(token)
                     running[node_id] = task
                     if self._control_enabled:
                         task.add_done_callback(
@@ -444,7 +675,7 @@ class GraphWorkflow:
                     # Failures above may have unblocked skips; settle again
                     # before deciding whether anything is left to do.
                     self._settle(snap, nodes, order, input.input, outputs)
-            if not running:
+            if not running and self._transition is None:
                 stuck = [n for n in order if self._states[n].status in (PENDING, READY)]
                 if aborting or not stuck:
                     break
@@ -463,8 +694,10 @@ class GraphWorkflow:
                     lambda: (
                         bool(self._done)
                         or (self._cancel_requested and not self._closing)
+                        or self._wake
                     )
                 )
+                self._wake = False
             except asyncio.CancelledError:
                 cancelled = True
                 workflow.logger.info(
@@ -513,6 +746,10 @@ class GraphWorkflow:
                     abort()
 
         self._closing = True
+        if self._transition is not None:
+            # A transition interrupted by cancellation or failure: let its
+            # handler observe the cancelled recovery before the run closes.
+            await workflow.wait_condition(lambda: self._transition is None)
         if (cancelled or failures) and saga:
             if self._control_enabled:
                 cleanup = asyncio.create_task(run_compensations(undo))
@@ -556,6 +793,7 @@ class GraphWorkflow:
             nodes=[self._states[n] for n in order],
             outputs=outputs,
             output=output,
+            generation=self._generation,
         )
 
     # ------------------------------------------------------------- helpers
@@ -691,6 +929,7 @@ class GraphWorkflow:
                 GraphWorkflow.run,
                 GraphWorkflowInput(
                     execution_id=execution_id,
+                    capture_lineage=input.capture_lineage,
                     definition=GraphSnapshot.from_dict(child.definition),
                     input=node_input,
                     owner=input.owner,
@@ -707,6 +946,7 @@ class GraphWorkflow:
             DynamicWorkflow.run,
             DynamicWorkflowInput(
                 execution_id=execution_id,
+                capture_lineage=input.capture_lineage,
                 definition=DefinitionSnapshot.from_dict(child.definition),
                 input=node_input,
                 budget_id=input.budget_id,

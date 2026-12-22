@@ -183,7 +183,22 @@ class HumanApproval(BaseModel):
         return self
 
 
+class AgentIntegrity(BaseModel):
+    """Explicit, non-secret deployment version identifiers and configuration bindings."""
+
+    model_config = ConfigDict(extra="forbid")
+    implementation: str = Field(min_length=1, max_length=128)
+    prompt_version: str = Field(min_length=1, max_length=128)
+    model_identifier: str = Field(min_length=1, max_length=128)
+    inference_settings_version: str = Field(min_length=1, max_length=128)
+    output_schema_version: str = Field(min_length=1, max_length=128)
+    tools: dict[str, str]
+    external_versions: dict[str, str]
+    bindings: dict[str, str] = Field(default_factory=dict)
+
+
 class GraphNode(BaseModel):
+    integrity: AgentIntegrity | None = None
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(
@@ -257,6 +272,7 @@ class GraphNode(BaseModel):
             "when",
             "compensation",
             "human_approval",
+            "integrity",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
@@ -270,6 +286,7 @@ class GraphNode(BaseModel):
 
 
 class GraphDefinition(BaseModel):
+    configuration: dict[str, Any] | None = None
     model_config = ConfigDict(extra="forbid")
 
     inputs: dict[str, InputFieldSpec] | None = None
@@ -306,7 +323,7 @@ class GraphDefinition(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset(self, handler: SerializerFunctionWrapHandler) -> Any:
         data = handler(self)
-        for key in ("inputs", "output", "capabilities"):
+        for key in ("inputs", "output", "capabilities", "configuration"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -950,6 +967,42 @@ def compile_graph(
 ) -> GraphSnapshot:
     """Validate a graph completely and freeze it. Raises DefinitionValidationError."""
     ctx = ctx or CompileContext()
+    from app.services.recovery import lookup
+
+    resolved = []
+    for node in definition.nodes:
+        mapping = dict(node.input)
+        if node.integrity:
+            for input_field, path in node.integrity.bindings.items():
+                try:
+                    value = lookup(definition.configuration or {}, path)
+                except (KeyError, ValueError, IndexError, TypeError):
+                    raise DefinitionValidationError(
+                        [
+                            DefinitionIssue(
+                                node.id, "invalid_binding", "Unknown configuration path"
+                            )
+                        ]
+                    ) from None
+                if input_field in mapping or (
+                    isinstance(value, dict) and COALESCE in value
+                ):
+                    raise DefinitionValidationError(
+                        [
+                            DefinitionIssue(
+                                node.id,
+                                "invalid_binding",
+                                "Ambiguous configuration binding",
+                            )
+                        ]
+                    )
+                mapping[input_field] = (
+                    "$" + value
+                    if isinstance(value, str) and value.startswith("$")
+                    else value
+                )
+        resolved.append(node.model_copy(update={"input": mapping}))
+    definition = definition.model_copy(update={"nodes": resolved})
     issues = _structure_issues(definition)
     known = {n.id for n in definition.nodes}
 

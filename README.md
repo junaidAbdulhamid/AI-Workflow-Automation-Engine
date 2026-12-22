@@ -1611,3 +1611,130 @@ On macOS arm64 with Python 3.12.14 and Temporal Server 1.32.2, the synthetic Tem
 | Temporal end-to-end execution | 148.37 | 299.82 | 350.13 |
 
 These were short, local smoke runs with synthetic activities. Use them to verify measurement plumbing. Establish deployment-specific baselines before setting SLOs or release thresholds.
+
+## Dependency-aware state integrity and recovery previews
+
+A workflow row's UUID identifies an immutable configuration version. Posting the same workflow name creates another version. Execution startup freezes the resolved graph, its configuration bindings, and the selected activity versions. Database uniqueness arbitrates concurrent version creation. Migration `a69c05bd32ef` preserves existing UUIDs and installs database guards on historical rows. Apply it before upgrading the API and workers with `alembic upgrade head`.
+
+```mermaid
+flowchart LR
+  Author -->|Save version| API[FastAPI]
+  API -->|Validate graph and bindings| V[(PostgreSQL workflow versions)]
+  API -->|Start with frozen snapshot| T[Temporal]
+  T -->|Activity arguments and version header| W[Activity worker]
+  W -->|Commit artifact, lineage and selection| DB[(PostgreSQL)]
+  W -->|Acknowledge accepted output| T
+  API -->|Compare source and target| P[Recovery planner]
+  DB -->|Scoped lineage| P
+  T -->|Acknowledged output hashes| P
+  P -->|Ordered preview and reasons| Author
+```
+
+### Defining dependencies
+
+The [branched example](examples/recovery-branches.json) uses only mocked search. A node's `depends_on` lists execution prerequisites. Each `integrity.bindings` entry maps an activity argument to a JSON Pointer in `definition.configuration`. The compiler resolves those values before submission and validates the resulting input mapping. An activity receives only its mapped arguments. Declare implementation, prompt, model, inference-settings, schema, tool and external-data versions using non-secret identifiers. Keep credentials in provider configuration. Save full workflow edits through the existing workflow creation API.
+
+The worker fingerprints the node contract, bound configuration values, resolved activity arguments, allowlisted runtime settings and upstream content hashes using SHA-256 over sorted JSON. Output hashes cover the actual returned value. The lineage UUID identifies the accepted logical result, and its Temporal run, activity ID and attempt identify the producer. Retries after a committed result can return the stored artifact. The existing idempotency requirements for external actions still apply if a worker dies **before** it commits the result. Artifacts are deduplicated within each execution. PostgreSQL stores lineage separately from the current selection.
+
+### API and verification
+
+Enable the existing loopback bearer identity mechanism described under execution control. The configuration and recovery endpoints require the owner identity.
+
+| Operation | Endpoint |
+| --- | --- |
+| Create a workflow version with a complete definition | `POST /workflows` |
+| Save a configuration edit based on a specific graph version | `POST /workflows/{version_id}/versions` |
+| List the owner's versions of that workflow | `GET /workflows/{version_id}/versions` |
+| Read a historical version | `GET /workflows/{version_id}` |
+| Compare full definitions by JSON Pointer | `GET /workflows/{source_id}/compare/{target_id}` |
+| Inspect output lineage and upstream references | `GET /executions/{id}/lineage/{node_id}` |
+| Find downstream dependency records | `GET /executions/{id}/outputs/{lineage_id}/consumers` |
+| Preview a recovery plan, including reasons per node | `GET /executions/{id}/recovery-preview/{target_id}` |
+
+For the example, save and execute version 1. To create version 2, post `{"configuration":{"search":{"year":"2026"}}}` to the configuration edit endpoint. Request a preview for the original execution and version 2.
+
+| Node | Decision | Reason |
+| --- | --- | --- |
+| retrieval | RECOMPUTE | Bound field `/search/year` changed |
+| compliance | REUSE | Its inputs, runtime profile and upstream hashes still match |
+| report | WAIT_FOR_UPSTREAM | Its input depends on retrieval |
+
+The preview is read-only. It returns a content-derived plan ID, version IDs, changed paths, topological groups, upstream references and decisions. Module 2 can pass trusted refreshed records to `app.services.recovery.plan` in dependency order. If retrieval returns the same output hash, report can reuse its previous output. Module 2 must revalidate the plan against its actual worker environment before scheduling.
+
+Run the reproducible demonstration and regression checks from the repository root:
+
+```sh
+python -m pytest -q tests/test_configuration_retry.py tests/test_state_integrity.py tests/test_recovery_api.py
+python -m pytest -q tests/test_replay_compat.py
+python -m pytest -q
+```
+
+New API-started graph and step executions carry lineage through the production worker interceptors. Previously started executions retain their recorded contracts and do not acquire retrospective lineage. Graph recovery previews cover one owner, one execution and one workflow family. Approval and child-workflow boundary nodes require a separate execution-control decision. Live mutable search and RAG sources lack immutable revisions. Preview verification reads the pinned run's Temporal history and therefore depends on its retention and availability. Outputs already expired from history need fresh evidence before reuse.
+
+### Implementation log — state integrity module 1
+
+Extended the existing graph compiler, version store and worker registration. Added execution-scoped artifacts, append-only output lineage, selected-output pointers, owner-scoped recovery routes and a pure DAG planner. The pre-change Temporal reproduction saved a second PostgreSQL definition while a mock activity was running. The first attempt failed and the retry still saw the original value. Configuration drift did not reproduce for that execution path. The post-change retry test additionally checks the version header and simulates loss of a completion acknowledgment.
+
+Lineage distinguishes upstream prerequisites from activity arguments actually sourced from upstream outputs. The consumers endpoint uses the latter, including the selected coalesce alternative. For approval or child outputs without an activity lineage row, a consumer can record the content hash without a producer lineage UUID. Explicit configuration edits record the selected base version as their parent. Older versions may have no recorded parent. Preview requires ownership of both workflow versions, including when the execution used a shared definition.
+
+Verification recorded for this module: 547 backend tests passed against local Temporal and PostgreSQL, including historical replay. Frontend TypeScript checking passed, along with 8 Vitest and 3 Playwright tests. Ruff passed on the changed Python files.
+
+### Module 2 implementation log
+
+Migration `b63f1d97ac25` adds the selected output generation to the execution row. The recovery publication transaction locks that row, checks the expected generation, verifies output ownership and node scope, and replaces the root output selection atomically. Identical publication retries return the recorded generation. Generation-zero activity completions can retain historical lineage after publication, while the execution-row lock prevents them from changing the selected output set.
+
+#### Configuration transitions of running executions (stages 2–7)
+
+A running graph execution can now be moved to another configuration version of the same workflow, through Temporal. Saving a version never changes an execution. Only an explicit, owner-scoped confirmation does:
+
+```mermaid
+sequenceDiagram
+  participant U as Owner
+  participant A as FastAPI
+  participant DB as PostgreSQL
+  participant G as GraphWorkflow (execution)
+  participant R as RecoveryGenerationWorkflow (child)
+  U->>A: GET /executions/{id}/recovery-preview/{v2}
+  U->>A: POST /executions/{id}/recovery {plan_id, expected_generation, idempotency_key}
+  A->>DB: re-plan, reject stale plan, insert REQUESTED (one live op per generation)
+  A->>G: Update apply_configuration (Update ID = operation ID), wait for ACCEPTED
+  G->>G: validator: generation, no other transition, same node IDs, open approvals
+  G->>G: pause launches, let running activities finish under generation 0
+  G->>R: child <root>/recovery-<operation>, scope = completed nodes
+  R->>DB: VALIDATING, PLANNING, INVALIDATING, RECOMPUTING (events per level)
+  R->>R: REUSE / RECOMPUTE in dependency order, early termination on equal hashes
+  R->>DB: VERIFYING, then publish selection + COMPLETED in one transaction
+  G->>DB: load recomputed payloads (activity)
+  G->>G: adopt target snapshot, generation 1, resume pending nodes on v2
+```
+
+| Operation | Endpoint |
+| --- | --- |
+| Apply a previewed transition (202, or 200 for an idempotent replay) | `POST /executions/{id}/recovery` |
+| Recovery history of an execution | `GET /executions/{id}/recovery` |
+| Operation status, decisions and backend timeline | `GET /recovery/{operation_id}` |
+| One node's planned and applied decision with its events | `GET /recovery/{operation_id}/decisions/{node_id}` |
+
+Safeguards:
+
+- **Stale plans** are rejected (409) when the re-derived `plan_id` differs, or when the execution's selected generation moved on.
+- **Concurrent transitions** are serialized by a partial unique index: one live operation per execution and target generation. The workflow validator also rejects a second transition while one is in flight.
+- **Duplicate requests** with the same idempotency key replay the same operation. The same key with a different request returns 409.
+- **Fencing.** Activities launched after a transition carry the target version and generation in headers. The lineage interceptor pins them to the completed operation's frozen target snapshot, and selects a result only if its generation equals the execution's selected generation. A late result from an older generation keeps its lineage row for audit, but never becomes selected.
+- **Consistent output sets.** Selected outputs change only in the publication transaction, which also completes the operation. A failed or cancelled recovery leaves the execution on its current generation, and it resumes there.
+- **Open approvals** stay open across a transition only if none of their ancestors can change. Otherwise the transition is rejected.
+
+The recompute adapter now supports **conditional nodes**. The condition is re-evaluated on the selected upstream outputs. If it would now be false, the target version would skip the node; recovery fails with `RecoveryBranchChanged` instead of silently rerouting.
+
+Fixed Module 1 defect: the lineage interceptor took the execution row lock *after* inserting rows that reference it. Parallel nodes of one execution could then deadlock in PostgreSQL. It was found as an intermittent failure while repeating the new tests, and the lock is now taken first.
+
+Verified with `python -m pytest -q tests/test_configuration_transition.py tests/test_recovery_executor.py tests/test_recovery_selection.py tests/test_recovery_api.py` (local Temporal and PostgreSQL, mock search) and the full suite.
+
+Not implemented yet (spec stages 8–16):
+- derived executions for completed runs (rejected with 409 today)
+- chained transitions from generation 1 onwards
+- budgeted executions, write side effects and real AI providers in the recompute adapter
+- the recovery and lineage frontend
+- the investigation tools and debugging swarm
+- controlled failure injection, recovery and swarm benchmarks
+- the observability additions

@@ -139,6 +139,7 @@ class GraphWorkflowInput:
     budget_id: str | None = None
     lifetime_seconds: float | None = None
     owner: str | None = None
+    capture_lineage: bool = False
 
 
 @dataclass
@@ -158,6 +159,9 @@ class NodeState:
     error: dict[str, Any] | None = None
     started_seq: int | None = None  # order of starts (deterministic counter)
     finished_seq: int | None = None  # order of completions
+    # Execution generation that produced the node's current output (0 = the
+    # original run; a reused output keeps the generation it came from).
+    generation: int = 0
 
 
 @dataclass
@@ -168,6 +172,8 @@ class GraphWorkflowResult:
     outputs: dict[str, dict[str, Any]]
     # The output node's output, or {sink id: output} for every completed sink.
     output: dict[str, Any]
+    # Selected-output generation the result is consistent with (0 = original).
+    generation: int = 0
 
 
 def is_graph_snapshot(data: dict[str, Any]) -> bool:

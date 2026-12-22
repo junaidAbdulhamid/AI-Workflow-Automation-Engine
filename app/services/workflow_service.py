@@ -149,6 +149,7 @@ async def create_workflow(
     owner: str = DEFAULT_OWNER,
     shared: bool = False,
     layout: dict | None = None,
+    parent_version_id: uuid.UUID | None = None,
     allowed_capabilities: frozenset[str] | None = None,
 ) -> WorkflowRecord:
     """Persist a new immutable version (n+1) of the named workflow."""
@@ -163,7 +164,20 @@ async def create_workflow(
         current = await session.scalar(
             select(func.max(WorkflowRecord.version)).where(WorkflowRecord.name == name)
         )
+        parent = parent_version_id
+        if parent is None and current:
+            parent = await session.scalar(
+                select(WorkflowRecord.id)
+                .where(
+                    WorkflowRecord.name == name,
+                    WorkflowRecord.owner == owner,
+                    WorkflowRecord.version <= current,
+                )
+                .order_by(WorkflowRecord.version.desc())
+                .limit(1)
+            )
         record = WorkflowRecord(
+            parent_version_id=parent,
             name=name,
             version=(current or 0) + 1,
             definition=definition.model_dump(mode="json"),

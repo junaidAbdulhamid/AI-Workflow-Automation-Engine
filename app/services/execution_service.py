@@ -423,6 +423,7 @@ class ExecutionService:
             run: Any = GraphWorkflow.run
             arg: Any = GraphWorkflowInput(
                 execution_id=str(record.id),
+                capture_lineage=True,
                 definition=GraphSnapshot.from_dict(record.definition_snapshot),
                 input=record.input,
                 owner=record.owner,
@@ -433,6 +434,7 @@ class ExecutionService:
             run = DynamicWorkflow.run
             arg = DynamicWorkflowInput(
                 execution_id=str(record.id),
+                capture_lineage=True,
                 definition=DefinitionSnapshot.from_dict(record.definition_snapshot),
                 input=record.input,
                 budget_id=budget_id,

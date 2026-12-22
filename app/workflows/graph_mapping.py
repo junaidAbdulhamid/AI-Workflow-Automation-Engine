@@ -63,6 +63,7 @@ def resolve_graph_mapping(
     *,
     initial: dict[str, Any],
     outputs: dict[str, dict[str, Any]],
+    consumed: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a node's input. Raises MappingResolutionError."""
     resolved: dict[str, Any] = {}
@@ -72,6 +73,8 @@ def resolve_graph_mapping(
             for text in value[COALESCE]:
                 try:
                     resolved[key] = _resolve(text, initial=initial, outputs=outputs)
+                    if consumed is not None and text.startswith("$steps."):
+                        consumed.add(text.split(".")[1])
                     break
                 except MappingResolutionError:
                     continue
@@ -82,6 +85,8 @@ def resolve_graph_mapping(
                 )
         elif is_reference(value):
             resolved[key] = _resolve(value, initial=initial, outputs=outputs)
+            if consumed is not None and value.startswith("$steps."):
+                consumed.add(value.split(".")[1])
         else:
             resolved[key] = unescape_literal(value)
     return resolved

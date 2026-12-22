@@ -32,7 +32,14 @@ from temporalio.worker import Worker
 from app.activities import persistence
 from app.activities.budget import BudgetInterceptor
 from app.activities.control import project_approval_activity
+from app.activities.lineage import LineageInterceptor
 from app.activities.pipeline import validate_step_delay_setting
+from app.activities.recovery import (
+    load_recovery_outputs,
+    publish_recovery_generation,
+    recompute_recovery_node,
+    record_recovery,
+)
 from app.activities.research import (
     generate_report,
     research_company,
@@ -52,12 +59,18 @@ from app.registry.routing import (
 from app.temporal.client import get_client
 from app.workflows.dynamic_workflow import DynamicWorkflow
 from app.workflows.graph_workflow import GraphWorkflow
+from app.workflows.recovery_generation import RecoveryGenerationWorkflow
 from app.workflows.research_workflow import ResearchWorkflow
 
 logger = logging.getLogger(__name__)
 
 
-WORKFLOWS = [ResearchWorkflow, DynamicWorkflow, GraphWorkflow]
+WORKFLOWS = [
+    ResearchWorkflow,
+    DynamicWorkflow,
+    GraphWorkflow,
+    RecoveryGenerationWorkflow,
+]
 # On shutdown, give in-flight activities this long to finish before they
 # are cancelled.
 GRACEFUL_SHUTDOWN = timedelta(seconds=10)
@@ -75,10 +88,18 @@ def build_worker(client: Client, task_queue: str) -> Worker:
             research_company,
             generate_report,
             project_approval_activity,
+            publish_recovery_generation,
+            recompute_recovery_node,
+            record_recovery,
+            load_recovery_outputs,
             *worker_activities(),
         ],
         graceful_shutdown_timeout=GRACEFUL_SHUTDOWN,
-        interceptors=[*worker_interceptors(), BudgetInterceptor()],
+        interceptors=[
+            *worker_interceptors(),
+            LineageInterceptor(),
+            BudgetInterceptor(),
+        ],
     )
 
 
@@ -96,6 +117,10 @@ def pool_plan(routes: TaskRoutes, pools: list[str]) -> dict[str, dict[str, Any]]
                 research_company,
                 generate_report,
                 project_approval_activity,
+                publish_recovery_generation,
+                recompute_recovery_node,
+                record_recovery,
+                load_recovery_outputs,
             ]
         else:
             entry["activities"] += worker_activities(pool)
@@ -112,7 +137,11 @@ def build_pool_workers(
             workflows=entry["workflows"],
             activities=entry["activities"],
             graceful_shutdown_timeout=GRACEFUL_SHUTDOWN,
-            interceptors=[*worker_interceptors(), BudgetInterceptor()],
+            interceptors=[
+                *worker_interceptors(),
+                LineageInterceptor(),
+                BudgetInterceptor(),
+            ],
         )
         for queue, entry in pool_plan(routes, pools).items()
     ]

@@ -19,6 +19,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Integer,
     String,
     Text,
@@ -65,6 +66,9 @@ class WorkflowRecord(TimestampMixin, Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+    parent_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("workflows.id")
+    )
     name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     definition: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -83,6 +87,9 @@ class WorkflowRecord(TimestampMixin, Base):
 class ExecutionRecord(TimestampMixin, Base):
     __tablename__ = "executions"
     __table_args__ = (
+        CheckConstraint(
+            "selected_generation >= 0", name="ck_execution_selected_generation"
+        ),
         UniqueConstraint(
             "workflow_id", "idempotency_key", name="uq_executions_idempotency"
         ),
@@ -100,6 +107,7 @@ class ExecutionRecord(TimestampMixin, Base):
         index=True,
     )
     workflow_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    selected_generation: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     owner: Mapped[str | None] = mapped_column(String(100), index=True)
     definition_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     temporal_workflow_id: Mapped[str] = mapped_column(
@@ -247,3 +255,151 @@ class BudgetReservation(Base):
     reservation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     reserved: Mapped[dict[str, Any]] = mapped_column(JSONB)
     actual: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
+class OutputArtifact(Base):
+    __tablename__ = "output_artifacts"
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id"), primary_key=True
+    )
+    content_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSONB)
+
+
+class OutputLineage(Base):
+    __tablename__ = "output_lineage"
+    __table_args__ = (
+        UniqueConstraint("run_id", "node_id", name="uq_agent_run_node"),
+        UniqueConstraint(
+            "id", "execution_id", "workflow_path", "node_id", name="uq_lineage_scope"
+        ),
+        ForeignKeyConstraint(
+            ["execution_id", "output_hash"],
+            ["output_artifacts.execution_id", "output_artifacts.content_hash"],
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id"), index=True
+    )
+    version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workflows.id"), index=True
+    )
+    run_id: Mapped[str] = mapped_column(String(64))
+    workflow_path: Mapped[str] = mapped_column(String(1024))
+    node_id: Mapped[str] = mapped_column(String(63), index=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    attempt: Mapped[int] = mapped_column(Integer)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    output_hash: Mapped[str] = mapped_column(String(64))
+    details: Mapped[dict] = mapped_column(JSONB)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class SelectedOutput(Base):
+    __tablename__ = "selected_outputs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["lineage_id", "execution_id", "workflow_path", "node_id"],
+            [
+                "output_lineage.id",
+                "output_lineage.execution_id",
+                "output_lineage.workflow_path",
+                "output_lineage.node_id",
+            ],
+        ),
+    )
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id"), primary_key=True
+    )
+    workflow_path: Mapped[str] = mapped_column(String(1024), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(63), primary_key=True)
+    lineage_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("output_lineage.id"), unique=True
+    )
+
+
+RECOVERY_STATES = (
+    "REQUESTED",
+    "VALIDATING",
+    "PLANNING",
+    "INVALIDATING",
+    "RECOMPUTING",
+    "VERIFYING",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+)
+RECOVERY_TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
+
+
+class RecoveryOperation(Base):
+    """One requested configuration transition of an execution (fenced by generation).
+
+    At most one non-failed operation may target a given generation, so concurrent
+    transitions are serialized by the database before Temporal sees them.
+    """
+
+    __tablename__ = "recovery_operations"
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_id", "idempotency_key", name="uq_recovery_idempotency"
+        ),
+        CheckConstraint(
+            "state IN ('REQUESTED','VALIDATING','PLANNING','INVALIDATING',"
+            "'RECOMPUTING','VERIFYING','COMPLETED','FAILED','CANCELLED')",
+            name="ck_recovery_state",
+        ),
+        CheckConstraint(
+            "target_generation = source_generation + 1",
+            name="ck_recovery_generation_step",
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("executions.id"), index=True
+    )
+    owner: Mapped[str] = mapped_column(String(100))
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    request_fingerprint: Mapped[str] = mapped_column(String(64))
+    plan_id: Mapped[str] = mapped_column(String(64))
+    source_version: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"))
+    target_version: Mapped[uuid.UUID] = mapped_column(ForeignKey("workflows.id"))
+    source_generation: Mapped[int] = mapped_column(Integer)
+    target_generation: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16))
+    # Planned decisions (preview) and the decisions actually applied.
+    planned: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    decisions: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # The compiled target snapshot activities of later generations are pinned to.
+    target_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    recovery_workflow_id: Mapped[str] = mapped_column(String(1024))
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RecoveryEvent(Base):
+    """Backend timeline of a recovery operation (written by activities, idempotent)."""
+
+    __tablename__ = "recovery_events"
+    operation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("recovery_operations.id"), primary_key=True
+    )
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(40))
+    node_id: Mapped[str | None] = mapped_column(String(63))
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

@@ -145,6 +145,7 @@ class DynamicWorkflowInput:
     budget_id: str | None = None
     lifetime_seconds: float | None = None
     execution_control: bool = False
+    capture_lineage: bool = False
 
 
 @dataclass

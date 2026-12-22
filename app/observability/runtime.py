@@ -32,6 +32,20 @@ class JsonFormatter(logging.Formatter):
             "event": getattr(record, "telemetry_event", record.funcName),
             **(correlation.get() or {}),
         }
+        integrity = getattr(record, "integrity", {})
+        for key in (
+            "execution_id",
+            "plan_id",
+            "configuration_version",
+            "agent_id",
+            "generation",
+            "input_fingerprint",
+            "output_hash",
+            "decision",
+            "reason",
+        ):
+            if key in integrity:
+                data[key] = integrity[key]
         if span.is_valid:
             data.update(
                 trace_id=f"{span.trace_id:032x}", span_id=f"{span.span_id:016x}"

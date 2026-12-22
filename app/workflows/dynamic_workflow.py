@@ -52,6 +52,7 @@ from temporalio.exceptions import (
 from temporalio.exceptions import TimeoutError as TemporalTimeoutError
 
 with workflow.unsafe.imports_passed_through():
+    from app.services.recovery import digest
     from app.workflows.control_types import BUDGET_PAYLOAD_KEY
     from app.workflows.deadline import run_with_lifetime
     from app.workflows.dynamic_types import (
@@ -77,6 +78,7 @@ with workflow.unsafe.imports_passed_through():
         MappingResolutionError,
         resolve_mapping,
     )
+    from app.workflows.version_headers import consumed_hashes
 
 
 def _retry_policy(step: StepSnapshot | CompensationSnapshot) -> RetryPolicy:
@@ -296,6 +298,17 @@ class DynamicWorkflow:
                         ) from None
                     raise failure from None
             try:
+                if input.capture_lineage:
+                    referenced = {
+                        value.split(".")[1]
+                        for value in (step.input_mapping or {}).values()
+                        if isinstance(value, str) and value.startswith("$steps.")
+                    }
+                    if step.input_mapping is None and results:
+                        referenced.add(results[-1].step_id)
+                    consumed_hashes.set(
+                        {key: digest(outputs[key]) for key in sorted(referenced)}
+                    )
                 payload = await _execute_step(step, step_input, input.budget_id)
             except _CompletedDespiteCancel as done:
                 outputs[step.id] = done.result

@@ -8,6 +8,15 @@ from opentelemetry.trace import Status
 
 SAFE_ATTRIBUTES = frozenset(
     {
+        "execution_id",
+        "plan_id",
+        "configuration_version",
+        "agent_id",
+        "generation",
+        "input_fingerprint",
+        "output_hash",
+        "decision",
+        "reason",
         "workflow_execution_id",
         "temporal_workflow_id",
         "temporal_run_id",

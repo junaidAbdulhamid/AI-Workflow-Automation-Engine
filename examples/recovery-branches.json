@@ -1,0 +1,76 @@
+{
+  "name": "recovery-branches",
+  "definition": {
+    "configuration": {
+      "search": {
+        "year": "2025"
+      }
+    },
+    "nodes": [
+      {
+        "id": "retrieval",
+        "activity": "tools.web_search",
+        "integrity": {
+          "implementation": "1",
+          "prompt_version": "none",
+          "model_identifier": "mock",
+          "inference_settings_version": "1",
+          "tools": {
+            "search": "1"
+          },
+          "external_versions": {
+            "corpus": "fixture-v1"
+          },
+          "output_schema_version": "1",
+          "bindings": {
+            "query": "/search/year"
+          }
+        }
+      },
+      {
+        "id": "compliance",
+        "activity": "tools.web_search",
+        "input": {
+          "query": "policy"
+        },
+        "integrity": {
+          "implementation": "1",
+          "prompt_version": "none",
+          "model_identifier": "mock",
+          "inference_settings_version": "1",
+          "tools": {
+            "search": "1"
+          },
+          "external_versions": {
+            "corpus": "fixture-v1"
+          },
+          "output_schema_version": "1"
+        }
+      },
+      {
+        "id": "report",
+        "activity": "tools.web_search",
+        "depends_on": [
+          "retrieval",
+          "compliance"
+        ],
+        "input": {
+          "query": "$steps.retrieval.query"
+        },
+        "integrity": {
+          "implementation": "1",
+          "prompt_version": "none",
+          "model_identifier": "mock",
+          "inference_settings_version": "1",
+          "tools": {
+            "search": "1"
+          },
+          "external_versions": {
+            "corpus": "fixture-v1"
+          },
+          "output_schema_version": "1"
+        }
+      }
+    ]
+  }
+}

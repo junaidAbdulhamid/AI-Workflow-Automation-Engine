@@ -85,6 +85,7 @@ class ValidationResultOut(BaseModel):
 
 
 class WorkflowOut(BaseModel):
+    parent_version_id: uuid.UUID | None = None
     id: uuid.UUID
     name: str
     version: int
